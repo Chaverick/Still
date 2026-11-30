@@ -191,9 +191,6 @@ export function TodayView({
       return 'Checking connected cameras to pick the straight-on view.';
     }
     if (status === 'running') {
-      if (pipActive) {
-        return 'Floating in your mini-window. Work in other tabs or apps freely.';
-      }
       return '';
     }
     return 'One click starts local camera awareness — eyebrows, restlessness, and sit/stand desk rhythm.';
