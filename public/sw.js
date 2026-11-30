@@ -1,4 +1,4 @@
-const SHELL_CACHE = 'still-shell-v14';
+const SHELL_CACHE = 'still-shell-v15';
 const MODEL_CACHE = 'still-models-v1';
 
 const SHELL_ASSETS = [

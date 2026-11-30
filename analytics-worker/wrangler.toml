@@ -7,7 +7,7 @@ compatibility_date = "2025-01-29"
 [[d1_databases]]
 binding = "DB"
 database_name = "still-pulse-db"
-database_id = "REPLACE_WITH_YOUR_D1_DATABASE_ID"
+database_id = "2234fd29-49b1-4977-bf0a-b1bbb83ae0c0"
 
 [vars]
 # Comma-separated allowed origins (only your GitHub Pages apps can submit events)

@@ -14,7 +14,7 @@ type EventKind = 'visit' | 'explorer' | 'session_started' | 'good_visit' | 'reta
 
 // Paste your deployed Cloudflare Worker URL here (e.g. 'https://still-pulse.yourname.workers.dev')
 // or pass VITE_ANALYTICS_ENDPOINT at build time.
-export const DEFAULT_ANALYTICS_ENDPOINT = '';
+export const DEFAULT_ANALYTICS_ENDPOINT = 'https://still-pulse.armaan-shahanshah.workers.dev';
 
 const IGNORE_KEY = 'still:analytics-ignore:v1';
 const GOOD_SESSIONS_KEY = 'still:analytics-good-sessions:v1';
