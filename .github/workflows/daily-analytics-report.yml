@@ -1,0 +1,45 @@
+name: Daily Analytics Report (Still & Still Rhythm)
+
+on:
+  schedule:
+    # Runs daily at 16:00 UTC (8:00 AM PST / 9:00 AM PDT)
+    - cron: '0 16 * * *'
+  workflow_dispatch:
+    inputs:
+      force_send:
+        description: 'Send email even if there were 0 good visits (for testing)'
+        required: false
+        default: 'true'
+        type: boolean
+      report_date:
+        description: 'Optional YYYY-MM-DD override (leave empty for yesterday)'
+        required: false
+        default: ''
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  send-daily-report:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Check yesterday's funnel and email if ≥1 good visit
+        env:
+          PULSE_WORKER_URL: ${{ secrets.PULSE_WORKER_URL }}
+          PULSE_REPORT_SECRET: ${{ secrets.PULSE_REPORT_SECRET }}
+          GMAIL_ADDRESS: ${{ secrets.GMAIL_ADDRESS }}
+          GMAIL_APP_PASSWORD: ${{ secrets.GMAIL_APP_PASSWORD }}
+          REPORT_TO_EMAIL: ${{ secrets.REPORT_TO_EMAIL }}
+          REPORT_TIMEZONE: 'America/Los_Angeles'
+          FORCE_SEND: ${{ inputs.force_send || 'false' }}
+          REPORT_DATE: ${{ inputs.report_date || '' }}
+        run: python3 analytics-worker/send_daily_report.py

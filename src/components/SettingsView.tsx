@@ -1,4 +1,5 @@
 import { useRef, useState } from 'react';
+import { isAnalyticsExcluded, setAnalyticsExcluded } from '../lib/analytics';
 import {
   clearPoseSamples,
   clearTelemetry,
@@ -85,6 +86,7 @@ export function SettingsView({
   const trimmedName = settings.userName.trim();
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const [confirmClear, setConfirmClear] = useState(false);
+  const [analyticsExcluded, setAnalyticsExcludedState] = useState<boolean>(isAnalyticsExcluded);
 
   const handleImportChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -511,6 +513,29 @@ export function SettingsView({
                   </button>
                 </div>
               )}
+
+              <div className="toggle-row">
+                <div className="toggle-copy">
+                  <div className="toggle-title">Don&rsquo;t count my visits on this device</div>
+                  <p className="toggle-desc">
+                    Still only counts anonymous page opens &amp; session durations (zero cookies,
+                    zero video or personal data). Turn this on for your own devices.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={analyticsExcluded}
+                  className={`switch ${analyticsExcluded ? 'switch--on' : ''}`}
+                  onClick={() => {
+                    const next = !analyticsExcluded;
+                    setAnalyticsExcluded(next);
+                    setAnalyticsExcludedState(next);
+                  }}
+                >
+                  <span className="switch-thumb" />
+                </button>
+              </div>
             </div>
           </section>
 

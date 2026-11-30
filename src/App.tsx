@@ -9,6 +9,11 @@ import { TodayView } from './components/TodayView';
 import { WhatWorksView } from './components/WhatWorksView';
 import { usePictureInPicture } from './hooks/usePictureInPicture';
 import { useStillSession, type RhythmTickSample } from './hooks/useStillSession';
+import {
+  initAnalytics,
+  setAnalyticsSessionRunning,
+  trackFeatureExplore,
+} from './lib/analytics';
 import { unlockAudio } from './lib/audio';
 import { buildDailyStory } from './lib/patterns';
 import { requestDesktopBannerPermission, setTabAlertVisual } from './lib/visualAlerts';
@@ -775,6 +780,31 @@ export function App() {
       session.showWhisper('Desktop banners are not supported in this browser', undefined, 3800);
     }
   }, [session, settings.desktopVisualBanner, updateSettings]);
+
+  // Privacy-first anonymous visit funnel (Visits → Explorers → Good 2m+ → Retained)
+  useEffect(() => initAnalytics('still'), []);
+
+  useEffect(() => {
+    setAnalyticsSessionRunning(session.status === 'running');
+  }, [session.status]);
+
+  useEffect(() => {
+    if (activeTab !== 'today') trackFeatureExplore(`tab:${activeTab}`);
+  }, [activeTab]);
+
+  useEffect(() => {
+    if (activeTab === 'settings' && settingsSection !== 'camera') {
+      trackFeatureExplore(`settings:${settingsSection}`);
+    }
+  }, [activeTab, settingsSection]);
+
+  useEffect(() => {
+    if (pipActive) trackFeatureExplore('pip');
+  }, [pipActive]);
+
+  useEffect(() => {
+    if (session.inMeetingMode) trackFeatureExplore('meeting');
+  }, [session.inMeetingMode]);
 
   // Glowing amber tab favicon & title beacon (works even when Mac audio is muted!)
   useEffect(() => {

@@ -1,0 +1,17 @@
+name = "still-pulse"
+main = "src/index.ts"
+compatibility_date = "2025-01-29"
+
+# After running: npx wrangler d1 create still-pulse-db
+# Paste the generated database_id below.
+[[d1_databases]]
+binding = "DB"
+database_name = "still-pulse-db"
+database_id = "REPLACE_WITH_YOUR_D1_DATABASE_ID"
+
+[vars]
+# Comma-separated allowed origins (only your GitHub Pages apps can submit events)
+ALLOWED_ORIGINS = "https://chaverick.github.io"
+# Reporting timezone offset in minutes from UTC (-480 = Pacific Standard / -420 = Pacific Daylight)
+# We also support IANA timezone formatting via Intl.DateTimeFormat in the Worker.
+REPORT_TIMEZONE = "America/Los_Angeles"
