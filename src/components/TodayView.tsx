@@ -1,18 +1,31 @@
-import { formatDuration } from '../lib/storage';
+import { useState } from 'react';
+import type { DailyStoryReport } from '../lib/patterns';
+import {
+  CALMING_TECHNIQUES,
+  CONTEXT_TAGS,
+  formatCameraLabel,
+  formatDuration,
+  formatShortDuration,
+  totalFaceTouches,
+  totalReliefMoves,
+} from '../lib/storage';
 import type {
+  CalmingTechniqueId,
+  CameraAngleWarning,
   CameraDeviceOption,
   DaySummary,
   EngineStatus,
   FrameGeometry,
+  LiveRhythmState,
   PiPKind,
+  PostureState,
   Stage1AutoCatch,
   StillSettings,
   VisionDiagnostics,
-  WelcomeBackPrompt,
 } from '../types';
-import { CalibrationDrawer } from './CalibrationDrawer';
+import { CyclicSighPacer } from './CyclicSighPacer';
+import { MorningSummaryCard } from './MorningSummaryCard';
 import { TypewriterHeadline } from './TypewriterHeadline';
-import { WelcomeBackCard } from './WelcomeBackCard';
 
 interface TodayViewProps {
   status: EngineStatus;
@@ -20,14 +33,31 @@ interface TodayViewProps {
   today: DaySummary;
   totalCalmSeconds: number;
   settings: StillSettings;
+  rhythm: LiveRhythmState;
+  inMeetingMode: boolean;
+  cameraOn: boolean;
   availableCameras: CameraDeviceOption[];
+  cameraAngleWarning: CameraAngleWarning | null;
+  morningStory: DailyStoryReport | null;
+  showIntro: boolean;
+  todayNotesCount: number;
+  onDismissIntro: () => void;
+  onAddQuickNote: (text: string, tags: string[]) => void;
+  onDismissMorningStory: () => void;
+  onOpenPatterns: () => void;
+  onOpenCalmTools: () => void;
+  onOpenCameraSetup: () => void;
   onUpdateSettings: (patch: Partial<StillSettings>) => void;
-  onSelectCamera: (deviceId: string) => void;
+  onToggleCamera: () => void;
+  onToggleMeetingMode: () => void;
+  onClearSpeaking: () => void;
+  onSetPostureManual: (next: PostureState) => void;
+  onConfirmPosturePrompt: (accepted: boolean) => void;
+  onAcknowledgeCameraAngle: () => void;
+  onSnoozeCalming: () => void;
+  onCompleteCalmingReset: (techniqueId: CalmingTechniqueId) => void;
   onStart: () => void;
   onStop: () => void;
-  onTestStage1: () => void;
-  onTestStage2: () => void;
-  onOpenSettings: () => void;
   pipSupported: boolean;
   autoPipSupported: boolean;
   autoPipPermission: 'granted' | 'prompt' | 'denied' | 'unknown';
@@ -41,16 +71,7 @@ interface TodayViewProps {
   onDismissFalseAlarmNudge: () => void;
   stage1AutoCatch: Stage1AutoCatch | null;
   onCancelStage1FalseAlarm: () => void;
-  welcomeBack: WelcomeBackPrompt | null;
-  onWelcomeCalm: (addAwayMinutes: boolean) => void;
-  onWelcomeRedirect: () => void;
-  onWelcomeGrace: () => void;
-  onWelcomeDismiss: () => void;
-  calibrationOpen: boolean;
-  onToggleCalibration: () => void;
-  videoRef: React.RefObject<HTMLVideoElement | null>;
   frameGeometry: FrameGeometry | null;
-  dwellSec: number;
   diagnostics: VisionDiagnostics;
 }
 
@@ -60,16 +81,32 @@ export function TodayView({
   today,
   totalCalmSeconds,
   settings,
+  rhythm,
+  inMeetingMode,
+  cameraOn,
   availableCameras,
+  cameraAngleWarning,
+  morningStory,
+  showIntro,
+  todayNotesCount,
+  onDismissIntro,
+  onAddQuickNote,
+  onDismissMorningStory,
+  onOpenPatterns,
+  onOpenCalmTools,
+  onOpenCameraSetup,
   onUpdateSettings,
-  onSelectCamera,
+  onToggleCamera,
+  onToggleMeetingMode,
+  onClearSpeaking,
+  onSetPostureManual,
+  onConfirmPosturePrompt,
+  onAcknowledgeCameraAngle,
+  onSnoozeCalming,
+  onCompleteCalmingReset,
   onStart,
   onStop,
-  onTestStage1,
-  onTestStage2,
-  onOpenSettings,
   pipSupported,
-  autoPipSupported,
   autoPipPermission,
   pipKind,
   pipError,
@@ -81,18 +118,31 @@ export function TodayView({
   onDismissFalseAlarmNudge,
   stage1AutoCatch,
   onCancelStage1FalseAlarm,
-  welcomeBack,
-  onWelcomeCalm,
-  onWelcomeRedirect,
-  onWelcomeGrace,
-  onWelcomeDismiss,
-  calibrationOpen,
-  onToggleCalibration,
-  videoRef,
   frameGeometry,
-  dwellSec,
   diagnostics,
 }: TodayViewProps) {
+  const [inlinePacerOpen, setInlinePacerOpen] = useState(false);
+  const [altTechniqueOffset, setAltTechniqueOffset] = useState(0);
+  const [noteDraft, setNoteDraft] = useState('');
+  const [noteTags, setNoteTags] = useState<string[]>([]);
+  const [noteFocused, setNoteFocused] = useState(false);
+
+  const toggleNoteTag = (tag: string) => {
+    setNoteTags((prev) =>
+      prev.includes(tag) ? prev.filter((t) => t !== tag) : [...prev, tag]
+    );
+  };
+
+  const handleQuickNoteSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    const trimmed = noteDraft.trim();
+    if (!trimmed) return;
+    onAddQuickNote(trimmed, noteTags);
+    setNoteDraft('');
+    setNoteTags([]);
+    setNoteFocused(false);
+  };
+
   const isRunning = status === 'running';
   const isBusy =
     status === 'requesting-camera' ||
@@ -100,11 +150,16 @@ export function TodayView({
     status === 'choosing-camera';
   const pipActive = pipKind !== 'none';
   const name = settings.userName.trim();
+  const shortCameraName = formatCameraLabel(
+    diagnostics.cameraLabel ||
+      availableCameras.find((c) => c.deviceId === settings.selectedCameraId)?.label ||
+      availableCameras[0]?.label
+  );
 
   const headline = (() => {
-    if (status === 'requesting-camera') return 'Opening your front camera locally.';
+    if (status === 'requesting-camera') return 'Opening your camera locally.';
     if (status === 'loading-models') return 'Preparing on-device awareness.';
-    if (status === 'choosing-camera') return 'Finding the camera in front of your face.';
+    if (status === 'choosing-camera') return 'Finding the camera in front of you.';
     if (status === 'running') {
       if (frameGeometry?.handInZone) {
         return name
@@ -112,58 +167,195 @@ export function TodayView({
           : 'Noticing a hand in your watched zone.';
       }
       if (diagnostics.faceState === 'away') return 'Waiting quietly until you return.';
+      if (inMeetingMode) return 'In a meeting. Hands watched gently.';
+      if (rhythm.isSpeaking) return 'Speaking · restlessness paused.';
+      if (rhythm.suggestCalming) {
+        return name
+          ? `${name}, you seem a little restless.`
+          : 'Noticing a bit of restlessness.';
+      }
       return 'You are here. Hands at ease.';
     }
     if (today.calmSeconds > 0) return 'Stillness builds quietly.';
-    return 'A quiet pause before the habit.';
+    return 'A quiet companion for your day.';
   })();
 
   const subline = (() => {
     if (status === 'requesting-camera') {
-      return 'Nothing is recorded or sent anywhere — frames stay strictly in this browser tab.';
+      return '100% on-device in this tab — zero video is ever recorded or sent.';
     }
     if (status === 'loading-models') {
-      return 'Loading bundled MediaPipe face and hand models from local cache.';
+      return 'Loading local face, hand, and posture models from cache.';
     }
     if (status === 'choosing-camera') {
-      return 'Quickly checking your connected cameras to pick the straight-on view.';
+      return 'Checking connected cameras to pick the straight-on view.';
     }
     if (status === 'running') {
       if (pipActive) {
-        return 'Floating in a mini-window at 4 FPS. Switch to another tab or app freely.';
+        return 'Floating in your mini-window. Work in other tabs or apps freely.';
       }
-      return diagnostics.faceState === 'cached'
-        ? 'Occlusion cache holding your watched zone steady.'
-        : diagnostics.cameraLabel
-          ? `Watching gently at 4 FPS on-device via ${diagnostics.cameraLabel}.`
-          : 'Watching gently at 4 FPS on-device. Keep reading or working as usual.';
+      return '';
     }
-    return '100% on-device eyebrow awareness. Zero cloud calls, zero video saved.';
+    return 'One click starts local camera awareness — eyebrows, restlessness, and sit/stand desk rhythm.';
   })();
 
-  const activeCueSummary = [
-    settings.stage1Enabled ? `Stage 1 (${settings.stage1DwellSec.toFixed(1)}s)` : null,
-    settings.stage2Enabled ? `Stage 2 (${settings.stage2DwellSec.toFixed(1)}s)` : null,
-    settings.soundEnabled ? 'Chime on' : 'Visual only',
-  ]
-    .filter(Boolean)
-    .join(' · ');
+  // Sit vs. Stand stretch progress
+  const boutMins = Math.floor(rhythm.boutSeconds / 60);
+  const targetMins =
+    rhythm.postureState === 'sitting' ? settings.sitWindowMinutes : settings.standWindowMinutes;
+  const boutPct = Math.min(100, Math.round((boutMins / Math.max(5, targetMins)) * 100));
+  const readyToSwitch = isRunning && boutMins >= Math.max(5, targetMins - 3);
+
+  const totalDeskSec = today.sittingSeconds + today.standingSeconds;
+  const standPct = totalDeskSec > 0 ? Math.round((today.standingSeconds / totalDeskSec) * 100) : 0;
+  const sitPct = totalDeskSec > 0 ? 100 - standPct : 100;
+
+  // Calming recommendation matching
+  const baseIdx = Math.max(
+    0,
+    CALMING_TECHNIQUES.findIndex((t) => t.id === rhythm.recommendedTechniqueId)
+  );
+  const shownTechnique =
+    CALMING_TECHNIQUES[(baseIdx + altTechniqueOffset) % CALMING_TECHNIQUES.length];
+
+  const touchesToday = totalFaceTouches(today.faceTouches);
+  const topFaceTouchSub = (() => {
+    if (touchesToday <= 0) return 'today';
+    const entries: Array<[string, number]> = [
+      ['chin', today.faceTouches.chin],
+      ['cheek', today.faceTouches.cheek],
+      ['mouth', today.faceTouches.noseMouth],
+      ['forehead', today.faceTouches.forehead],
+    ];
+    entries.sort((a, b) => b[1] - a[1]);
+    const [topLabel, topCount] = entries[0];
+    return topCount > 0 ? `· ${topCount} ${topLabel}` : 'today';
+  })();
+  const adjustmentsToday = totalReliefMoves(today);
+
+  const restlessnessLabel = !isRunning
+    ? 'Paused'
+    : inMeetingMode
+      ? 'Meeting · paused'
+      : rhythm.isSpeaking
+        ? 'Speaking · paused'
+        : rhythm.restlessnessLevel === 'restless'
+          ? `Restless (${rhythm.restlessnessScore})`
+          : rhythm.restlessnessLevel === 'stirring'
+            ? `Stirring (${rhythm.restlessnessScore})`
+            : `Settled (${rhythm.restlessnessScore})`;
 
   return (
     <div className="view-stack">
-      {/* Welcome Back check-in after 5-min walk or stepping away */}
-      {welcomeBack && (
-        <WelcomeBackCard
-          prompt={welcomeBack}
+      {/* Dismissible First-Time Welcome / Quick-Start Guide */}
+      {showIntro && (
+        <section className="intro-welcome-card" aria-label="Welcome to Still">
+          <div className="welcome-header">
+            <span className="section-label">Quick start</span>
+            <button
+              type="button"
+              id="btn-dismiss-intro-x"
+              className="text-link-btn text-link-btn--muted"
+              aria-label="Hide welcome guide"
+              onClick={onDismissIntro}
+            >
+              Hide ✕
+            </button>
+          </div>
+          <h2 className="intro-welcome-title">Welcome to Still</h2>
+          <p className="intro-welcome-lead">
+            A calm, 100% on-device companion for eyebrow awareness, restlessness, and sit/stand
+            desk balance — zero video is ever recorded or sent off your laptop.
+          </p>
+          <div className="intro-steps-grid">
+            <div className="intro-step-item">
+              <span className="intro-step-num">1 · Start</span>
+              <span className="intro-step-title">Tap Begin session</span>
+              <p className="intro-step-copy">
+                Turns on local camera awareness in this tab — no microphone or account needed.
+              </p>
+            </div>
+            <div className="intro-step-item">
+              <span className="intro-step-num">2 · Float</span>
+              <span className="intro-step-title">Pop out Mini-window</span>
+              <p className="intro-step-copy">
+                Keeps a tiny card floating over other tabs and Mac apps so you can work naturally.
+              </p>
+            </div>
+            <div className="intro-step-item">
+              <span className="intro-step-num">3 · Notice &amp; reset</span>
+              <span className="intro-step-title">Gentle cues, zero shame</span>
+              <p className="intro-step-copy">
+                A soft glow &amp; chime cue hands near your brows. Use Calm for a 60s guided breath
+                and Patterns to see your week.
+              </p>
+            </div>
+          </div>
+          <div className="welcome-actions">
+            {!isRunning && (
+              <button
+                type="button"
+                className="btn btn-primary btn-sm"
+                disabled={isBusy}
+                onClick={onStart}
+              >
+                Begin session
+              </button>
+            )}
+            <button
+              type="button"
+              id="btn-dismiss-intro"
+              className="btn btn-subtle btn-sm"
+              onClick={onDismissIntro}
+            >
+              Got it, hide intro
+            </button>
+          </div>
+        </section>
+      )}
+
+      {/* Contextual: Morning Summary Card (only shows starting the next day until dismissed) */}
+      {morningStory && (
+        <MorningSummaryCard
+          story={morningStory}
           userName={name}
-          onCalmReturn={onWelcomeCalm}
-          onRedirectedWhileAway={onWelcomeRedirect}
-          onGraceReturn={onWelcomeGrace}
-          onDismiss={onWelcomeDismiss}
+          onOpenPatterns={onOpenPatterns}
+          onDismiss={onDismissMorningStory}
         />
       )}
 
-      {/* Adaptive False-Alarm Learning Nudge */}
+      {/* Contextual: Non-blocking Camera-Angle Tip (tracking & brow alerts keep running normally) */}
+      {isRunning && cameraAngleWarning && (
+        <section className="nudge-card" role="status" aria-live="polite" aria-label="Camera angle tip">
+          <div className="welcome-header">
+            <span className="section-label">Camera angle tip · still watching</span>
+          </div>
+          <p className="nudge-copy">
+            <strong>{cameraAngleWarning.label}</strong> — tracking and alerts are still active,
+            though a steep angle can occasionally cause false alarms. Adjust if needed, or save this
+            as your normal desk view.
+          </p>
+          <div className="welcome-actions">
+            <button
+              type="button"
+              id="btn-ack-camera-angle"
+              className="btn btn-subtle btn-sm"
+              onClick={onAcknowledgeCameraAngle}
+            >
+              My camera is fine
+            </button>
+            <button
+              type="button"
+              className="btn btn-ghost btn-sm"
+              onClick={onOpenCameraSetup}
+            >
+              Switch camera
+            </button>
+          </div>
+        </section>
+      )}
+
+      {/* Contextual: Adaptive False-Alarm Nudge */}
       {recentFalseAlarms >= 2 && (
         <section className="nudge-card" aria-label="Adaptive sensitivity tuning">
           <div className="welcome-header">
@@ -177,8 +369,8 @@ export function TodayView({
             </button>
           </div>
           <p className="nudge-copy">
-            You dismissed {recentFalseAlarms} false alarms recently (like adjusting glasses or a
-            quick scratch). Want to soften sensitivity by one small step?
+            You dismissed {recentFalseAlarms} false alarms recently. Want to soften sensitivity by
+            one small step?
           </p>
           <div className="welcome-actions">
             <button
@@ -211,36 +403,38 @@ export function TodayView({
         </section>
       )}
 
-      {/* Hero Stillness Section */}
+      {/* =====================================================================
+          LAYER 1: Quiet Hero (generous whitespace, just 2 primary buttons)
+          ===================================================================== */}
       <section className="hero-section" aria-label="Session status">
         <TypewriterHeadline text={headline} />
-        <p className="hero-subline">{subline}</p>
+        {subline && <p className="hero-subline">{subline}</p>}
 
-        <div className="hero-cta-row">
+        <div className="hero-toolbar">
           {!isRunning ? (
             <button
               type="button"
               id="btn-session-toggle"
-              className="btn btn-primary btn-lg"
+              className="btn btn-primary btn-sm"
               disabled={isBusy}
               onClick={onStart}
             >
               {status === 'requesting-camera'
-                ? 'Requesting camera…'
+                ? 'Starting…'
                 : status === 'loading-models'
-                  ? 'Loading local models…'
+                  ? 'Loading…'
                   : status === 'choosing-camera'
-                    ? 'Choosing front camera…'
+                    ? 'Finding camera…'
                     : 'Begin session'}
             </button>
           ) : (
             <button
               type="button"
               id="btn-session-toggle"
-              className="btn btn-subtle btn-lg"
+              className="btn btn-subtle btn-sm"
               onClick={onStop}
             >
-              Pause session
+              Pause
             </button>
           )}
 
@@ -248,42 +442,90 @@ export function TodayView({
             <button
               type="button"
               id="btn-toggle-pip"
-              className={`btn btn-lg ${pipActive ? 'btn-subtle' : 'btn-ghost'}`}
-              title="Picture-in-Picture: floats a tiny Still card in the corner while you use other tabs or apps"
+              className={`btn btn-sm ${pipActive ? 'btn-subtle' : 'btn-ghost'}`}
+              title="Floats a tiny Still card in the corner over other tabs and Mac apps"
               onClick={onTogglePiP}
             >
-              {pipActive ? 'Close mini-window' : 'Float mini-window'}
+              {pipActive ? 'Close mini' : 'Mini-window'}
             </button>
           )}
 
-          <button
-            type="button"
-            id="btn-test-cue"
-            className="btn btn-ghost btn-lg"
-            onClick={onTestStage1}
-          >
-            Test cue
-          </button>
+          <span className="hero-toolbar-sep" aria-hidden="true" />
+
+          <div className="segmented segmented--compact" role="group" aria-label="Where you are working">
+            <button
+              type="button"
+              className={`segmented-btn ${settings.workContext === 'desk' ? 'segmented-btn--active' : ''}`}
+              onClick={() => onUpdateSettings({ workContext: 'desk' })}
+            >
+              At desk
+            </button>
+            <button
+              type="button"
+              className={`segmented-btn ${settings.workContext === 'portable' ? 'segmented-btn--active' : ''}`}
+              onClick={() => onUpdateSettings({ workContext: 'portable' })}
+            >
+              Away
+            </button>
+          </div>
+
+          {isRunning && rhythm.isSpeaking && !inMeetingMode ? (
+            <button
+              type="button"
+              id="btn-clear-speaking"
+              className="meeting-pill meeting-pill--compact meeting-pill--speaking"
+              title="Auto-detected speaking — click if you're not talking to clear for 20s"
+              onClick={onClearSpeaking}
+            >
+              <span className="meeting-pill-dot" aria-hidden="true" />
+              Speaking · ✕
+            </button>
+          ) : (
+            <button
+              type="button"
+              id="btn-meeting-toggle"
+              className={`meeting-pill meeting-pill--compact ${
+                inMeetingMode ? 'meeting-pill--active' : ''
+              }`}
+              aria-pressed={inMeetingMode}
+              title="Pauses restlessness during listen-only meetings (talking is also detected automatically)"
+              onClick={onToggleMeetingMode}
+            >
+              <span className="meeting-pill-dot" aria-hidden="true" />
+              {inMeetingMode ? 'In meeting' : 'Meeting'}
+            </button>
+          )}
         </div>
 
-        {/* Clear, friendly 1-line explanation of Floating Mini-Window (PiP) */}
-        {pipSupported && (
+        {/* Clean Camera on/off switch (switches on automatically when you start) */}
+        <div className="sensor-switch-row" role="group" aria-label="Camera switch">
+          <button
+            type="button"
+            id="btn-switch-camera"
+            role="switch"
+            aria-checked={cameraOn}
+            disabled={isBusy}
+            className={`sensor-toggle-pill ${cameraOn ? 'sensor-toggle-pill--on' : ''}`}
+            title={cameraOn ? `Turn ${shortCameraName} off` : `Turn ${shortCameraName} on`}
+            onClick={onToggleCamera}
+          >
+            <span>{shortCameraName}</span>
+            <span className="sensor-mini-switch" aria-hidden="true">
+              <span className="sensor-mini-thumb" />
+            </span>
+          </button>
+
+          {cameraOn && rhythm.dualCameraActive && (
+            <span className="rhythm-quiet-tag">2 cams</span>
+          )}
+        </div>
+
+        {/* Only show Auto-PiP tip when Chrome has explicitly blocked it */}
+        {pipSupported && autoPipPermission === 'denied' && (
           <p className="pip-helper-line">
-            {autoPipPermission === 'denied' ? (
-              <>
-                <strong>Auto-float is blocked in browser settings</strong> — click the site controls
-                icon left of the address bar to allow Automatic picture-in-picture, or click{' '}
-                <strong>Float mini-window</strong> above.
-              </>
-            ) : (
-              <>
-                <strong>Mini-window (Picture-in-Picture)</strong> pops out automatically when you
-                switch browser tabs
-                {autoPipSupported && settings.autoPipOnTabSwitch
-                  ? ' — click Float mini-window once to keep it floating over other Mac apps too.'
-                  : '. Click Float mini-window to keep it floating over other apps.'}
-              </>
-            )}
+            <strong>Auto-float is blocked in Chrome</strong> — click the site icon left of the
+            address bar to allow Automatic picture-in-picture, or use{' '}
+            <strong>Mini-window</strong> above.
           </p>
         )}
 
@@ -314,73 +556,326 @@ export function TodayView({
         )}
       </section>
 
-      {/* Editorial Stat Trio (cumulative calm time, urges redirected, grace recoveries) */}
-      <section className="metrics-strip" aria-label="Today's stillness summary">
+      {/* Contextual: Threshold-Triggered Calming Suggestion */}
+      {isRunning && rhythm.suggestCalming && (
+        <section className="calming-suggestion-card" aria-label="Calming suggestion">
+          <div className="welcome-header">
+            <span className="section-label">Gentle reset suggestion</span>
+            <button
+              type="button"
+              className="text-link-btn text-link-btn--muted"
+              onClick={() => {
+                setInlinePacerOpen(false);
+                onSnoozeCalming();
+              }}
+            >
+              Not now
+            </button>
+          </div>
+
+          <h2 className="calming-suggestion-title">{shownTechnique.title}</h2>
+          <p className="calming-suggestion-copy">
+            {altTechniqueOffset === 0 ? rhythm.recommendationReason : shownTechnique.summary}
+          </p>
+          <p className="calming-safety-line">{shownTechnique.neckSafetyNote}</p>
+
+          {inlinePacerOpen ? (
+            <CyclicSighPacer
+              compact
+              totalCycles={4}
+              onComplete={() => {
+                setInlinePacerOpen(false);
+                onCompleteCalmingReset('cyclic-sigh');
+              }}
+              onCancel={() => setInlinePacerOpen(false)}
+            />
+          ) : (
+            <div className="welcome-actions">
+              {shownTechnique.id === 'cyclic-sigh' ? (
+                <button
+                  type="button"
+                  className="btn btn-primary btn-sm"
+                  onClick={() => setInlinePacerOpen(true)}
+                >
+                  Start 60s guided breath
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  className="btn btn-primary btn-sm"
+                  onClick={() => onCompleteCalmingReset(shownTechnique.id)}
+                >
+                  I did this reset
+                </button>
+              )}
+              <button
+                type="button"
+                className="btn btn-subtle btn-sm"
+                onClick={() => setAltTechniqueOffset((n) => n + 1)}
+              >
+                Another idea
+              </button>
+              <button
+                type="button"
+                className="text-link-btn text-link-btn--muted"
+                onClick={onOpenCalmTools}
+              >
+                All calm tools →
+              </button>
+            </div>
+          )}
+        </section>
+      )}
+
+      {/* =====================================================================
+          TOP-LINE SUMMARY: Calm today · Urges redirected · Grace recoveries
+          ===================================================================== */}
+      <section className="metrics-strip metrics-strip--top" aria-label="Today's stillness summary">
         <div className="metric-item">
-          <span className="metric-label">Cumulative calm time</span>
+          <span className="metric-label">Calm today</span>
           <span className="metric-value tabular">{formatDuration(today.calmSeconds)}</span>
           <span className="metric-footnote">
             {totalCalmSeconds > today.calmSeconds
-              ? `${formatDuration(totalCalmSeconds)} all-time · never resets`
-              : 'Accumulates gently · never resets'}
+              ? `${formatDuration(totalCalmSeconds)} all-time`
+              : 'Accumulates gently'}
           </span>
         </div>
 
         <div className="metric-item">
           <span className="metric-label">Urges redirected</span>
           <span className="metric-value tabular">{today.urgesRedirected}</span>
-          <span className="metric-footnote">Stage 1 &amp; 2 catches today</span>
+          <span className="metric-footnote">Eyebrow catches today</span>
         </div>
 
         <div className="metric-item">
           <span className="metric-label">Grace recoveries</span>
           <span className="metric-value tabular">{today.graceRecoveries}</span>
-          <span className="metric-footnote">Noticed &amp; reset without shame</span>
+          <span className="metric-footnote">Reset without shame</span>
         </div>
       </section>
 
-      {/* Quiet 1-line summary bar linking to Settings for Gentle cues */}
-      <div className="cue-summary-bar">
-        <span className="cue-summary-text">
-          {activeCueSummary || 'All gentle cues paused'}
-        </span>
-        <div className="settings-inline-actions">
-          <button
-            type="button"
-            id="btn-today-preview-pause"
-            className="text-link-btn"
-            onClick={onTestStage2}
-          >
-            Preview pause
-          </button>
-          <span className="meta-dot" aria-hidden="true">
-            ·
-          </span>
-          <button
-            type="button"
-            id="btn-open-cue-settings"
-            className="text-link-btn"
-            onClick={onOpenSettings}
-          >
-            Cue settings →
-          </button>
-        </div>
-      </div>
+      {/* =====================================================================
+          UNIFIED LIVE RHYTHM CARD
+          (Desk Position + Voice Comfort dB + Quiet Background Signals)
+          ===================================================================== */}
+      <section className="unified-rhythm-card" aria-label="Live daily rhythm">
+        {/* Band 1: Desk Sitting vs. Standing (Desk mode only) */}
+        {settings.workContext === 'desk' && settings.sitStandGuidanceEnabled && (
+          <div className="rhythm-band">
+            <div className="rhythm-band-head">
+              <div className="rhythm-band-title-col">
+                <div className="rhythm-label-row">
+                  <span className="section-label">Desk rhythm</span>
+                  {rhythm.dualCameraActive && (
+                    <span className="rhythm-quiet-tag">2 cameras</span>
+                  )}
+                </div>
+                <p className="rhythm-band-sub">
+                  {!isRunning ? (
+                    <>
+                      Currently <strong>{rhythm.postureState === 'standing' ? 'Standing' : 'Sitting'}</strong> · quiet sit &amp; stand balance.
+                    </>
+                  ) : rhythm.postureState === 'sitting' ? (
+                    readyToSwitch ? (
+                      <>
+                        Sitting <strong className="tabular">{boutMins}m</strong> — good moment to
+                        stand at a natural pause.
+                      </>
+                    ) : (
+                      <>
+                        Sitting <strong className="tabular">{boutMins}m</strong> of {targetMins}m
+                        gentle window.
+                      </>
+                    )
+                  ) : readyToSwitch ? (
+                    <>
+                      Standing <strong className="tabular">{boutMins}m</strong> — nice stretch; sit
+                      whenever you&rsquo;re ready.
+                    </>
+                  ) : (
+                    <>
+                      Standing <strong className="tabular">{boutMins}m</strong> of {targetMins}m
+                      gentle window.
+                    </>
+                  )}
+                </p>
+              </div>
 
-      {/* Expandable Silhouette / Camera Calibration Preview */}
-      <CalibrationDrawer
-        expanded={calibrationOpen}
-        onToggleExpand={onToggleCalibration}
-        settings={settings}
-        availableCameras={availableCameras}
-        onUpdateSettings={onUpdateSettings}
-        onSelectCamera={onSelectCamera}
-        videoRef={videoRef}
-        frameGeometry={frameGeometry}
-        dwellSec={dwellSec}
-        sessionRunning={isRunning}
-        diagnostics={diagnostics}
-      />
+              <div className="segmented posture-segmented" role="group" aria-label="Current desk position">
+                <button
+                  type="button"
+                  id="btn-posture-sitting"
+                  className={`segmented-btn ${rhythm.postureState === 'sitting' ? 'segmented-btn--active segmented-btn--sit' : ''}`}
+                  onClick={() => onSetPostureManual('sitting')}
+                >
+                  Sitting
+                </button>
+                <button
+                  type="button"
+                  id="btn-posture-standing"
+                  className={`segmented-btn ${rhythm.postureState === 'standing' ? 'segmented-btn--active segmented-btn--stand' : ''}`}
+                  onClick={() => onSetPostureManual('standing')}
+                >
+                  Standing
+                </button>
+              </div>
+            </div>
+
+            {/* Rare, gentle dual-camera posture change confirmation bar */}
+            {isRunning && rhythm.pendingPosturePrompt && (
+              <div className="posture-confirm-bar" role="status" aria-live="polite">
+                <span className="posture-confirm-text">
+                  Looks like you{' '}
+                  <strong>
+                    {rhythm.pendingPosturePrompt.candidate === 'standing'
+                      ? 'stood up'
+                      : 'sat down'}
+                  </strong>{' '}
+                  — switch to{' '}
+                  {rhythm.pendingPosturePrompt.candidate === 'standing' ? 'Standing' : 'Sitting'}?
+                </span>
+                <div className="posture-confirm-actions">
+                  <button
+                    type="button"
+                    className="btn btn-primary btn-xs"
+                    onClick={() => onConfirmPosturePrompt(true)}
+                  >
+                    Yes
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-ghost btn-xs"
+                    onClick={() => onConfirmPosturePrompt(false)}
+                  >
+                    Still {rhythm.postureState}
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {isRunning && (
+              <div className="rhythm-bar-track">
+                <div
+                  className={`rhythm-bar-fill ${readyToSwitch ? 'rhythm-bar-fill--warm' : ''}`}
+                  style={{ width: `${Math.max(4, boutPct)}%` }}
+                />
+              </div>
+            )}
+
+            <div className="rhythm-split-meta tabular">
+              <span>
+                Stand <strong>{formatShortDuration(today.standingSeconds)}</strong>
+                {totalDeskSec >= 60 ? ` (${standPct}%)` : ''} · Sit{' '}
+                <strong>{formatShortDuration(today.sittingSeconds)}</strong>
+              </span>
+              <div className="split-bar-track split-bar-track--inline" aria-hidden="true">
+                <div className="split-bar-stand" style={{ width: `${standPct}%` }} />
+                <div className="split-bar-sit" style={{ width: `${sitPct}%` }} />
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* Band 2: Quiet Background Signals (one clean 3-column row, zero alerts) */}
+        <div className="rhythm-band rhythm-band--quiet">
+          <div className="silent-strip-grid">
+            <div className="silent-cell">
+              <span className="silent-cell-label">Restlessness</span>
+              <span className="silent-cell-val tabular">{restlessnessLabel}</span>
+            </div>
+            <div className="silent-cell">
+              <span className="silent-cell-label">Neck &amp; shoulder shifts</span>
+              <span className="silent-cell-val tabular">
+                {adjustmentsToday}{' '}
+                <span className="silent-cell-sub">
+                  {today.forwardLeanSeconds >= 60
+                    ? `· ${formatShortDuration(today.forwardLeanSeconds)} lean`
+                    : 'today'}
+                </span>
+              </span>
+            </div>
+            <div className="silent-cell">
+              <span className="silent-cell-label">Face touches</span>
+              <span className="silent-cell-val tabular">
+                {touchesToday}{' '}
+                <span className="silent-cell-sub">{topFaceTouchSub}</span>
+              </span>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      {/* Quick 1-line note for Today (tags expand gently only while typing) */}
+      <form className="today-note-card" onSubmit={handleQuickNoteSubmit} aria-label="Add a quick note for today">
+        <div className="today-note-row">
+          <input
+            type="text"
+            id="input-today-quick-note"
+            className="today-note-input"
+            placeholder="Jot a quick note for today (trigger, meeting, win)…"
+            maxLength={280}
+            value={noteDraft}
+            onFocus={() => setNoteFocused(true)}
+            onChange={(e) => setNoteDraft(e.target.value)}
+          />
+          {noteDraft.trim().length > 0 ? (
+            <button type="submit" id="btn-save-today-note" className="btn btn-primary btn-xs">
+              Save note
+            </button>
+          ) : todayNotesCount > 0 ? (
+            <button
+              type="button"
+              className="text-link-btn text-link-btn--muted"
+              onClick={onOpenPatterns}
+            >
+              {todayNotesCount} {todayNotesCount === 1 ? 'note' : 'notes'} today →
+            </button>
+          ) : null}
+        </div>
+        {(noteFocused || noteDraft.trim().length > 0) && (
+          <div className="today-note-extras">
+            <div className="today-note-tags" role="group" aria-label="Optional context tags">
+              {CONTEXT_TAGS.map((tag) => {
+                const active = noteTags.includes(tag);
+                return (
+                  <button
+                    key={tag}
+                    type="button"
+                    className={`tag-chip ${active ? 'tag-chip--active' : ''}`}
+                    onClick={() => toggleNoteTag(tag)}
+                  >
+                    {tag}
+                  </button>
+                );
+              })}
+            </div>
+            <button
+              type="button"
+              className="text-link-btn text-link-btn--muted"
+              onClick={() => {
+                setNoteFocused(false);
+                if (!noteDraft.trim()) setNoteTags([]);
+              }}
+            >
+              Done
+            </button>
+          </div>
+        )}
+      </form>
+
+      <div className="today-quiet-foot">
+        <span className="today-quiet-note">
+          100% on-device · Zero video saved
+        </span>
+        <button
+          type="button"
+          id="btn-open-camera-setup"
+          className="text-link-btn"
+          onClick={onOpenCameraSetup}
+        >
+          Camera &amp; zone preview →
+        </button>
+      </div>
     </div>
   );
 }

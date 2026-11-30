@@ -1,11 +1,29 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { playSingingBowl, unlockAudio } from '../lib/audio';
+import { DualCameraMonitor } from '../lib/dualCameraPosture';
+import { RhythmSignalProcessor } from '../lib/rhythmSignals';
+import {
+  appendPoseSample,
+  appendTelemetry,
+  formatCameraLabel,
+  updatePoseSampleOutcome,
+} from '../lib/storage';
 import { checkModelsCached, LocalVisionEngine } from '../lib/vision';
+import { fireVisualDesktopBanner } from '../lib/visualAlerts';
 import { WakeLockController } from '../lib/wakeLock';
 import type {
+  CameraAngleWarning,
   CameraDeviceOption,
   EngineStatus,
+  FaceTouchRegion,
+  FalseAlarmReason,
   FrameGeometry,
+  HandPoseSnapshot,
+  LiveRhythmState,
+  PostureCalibration,
+  PostureState,
+  ReliefMoveKind,
+  SampleOutcome,
   Stage1AutoCatch,
   StillSettings,
   VisionDiagnostics,
@@ -13,21 +31,39 @@ import type {
 } from '../types';
 
 const TARGET_INTERVAL_MS = 250; // 4 FPS loop
-const HAND_FLICKER_HOLD_MS = 380; // tolerate a brief 1-frame side-angle drop without losing dwell
-const CAMERA_STALL_MS = 2600; // flag if camera stops advancing frames for > 2.6s
-const STAGE1_AUTOCATCH_MS = 5000; // 5s auto-catch window after hand lowers
-const AWAY_PAUSE_CALM_MS = 30_000; // stop ticking calm time after 30s without face
-const WELCOME_BACK_THRESHOLD_MS = 5 * 60 * 1000; // 5 minutes stepped away / walk
+const HAND_FLICKER_HOLD_MS = 380;
+const CAMERA_STALL_MS = 2600;
+const STAGE1_AUTOCATCH_MS = 5000;
+const AWAY_PAUSE_CALM_MS = 30_000;
+const WELCOME_BACK_THRESHOLD_MS = 5 * 60 * 1000;
+const WELCOME_BACK_TOAST_MS = 20_000;
+const BAD_ANGLE_HOLD_MS = 6000;
+const GOOD_ANGLE_CLEAR_MS = 2200;
 
 export interface WhisperToast {
   id: number;
   message: string;
   undoEventId?: string;
+  falseAlarmEventId?: string;
+}
+
+export interface RhythmTickSample {
+  postureState: PostureState;
+  trackPosture: boolean;
+  restlessnessScore: number;
+  isRestless: boolean;
+  isForwardLean: boolean;
+  shoulderGuardPct: number;
 }
 
 interface UseStillSessionOptions {
   settings: StillSettings;
-  onAddCalmSecond: () => void;
+  calibration: PostureCalibration;
+  onUpdateCalibration: (patch: Partial<PostureCalibration>) => void;
+  onRhythmSecond: (sample: RhythmTickSample) => void;
+  onFaceTouchDetected: (region: FaceTouchRegion) => void;
+  onReliefMoveDetected: (kind: ReliefMoveKind) => void;
+  onPostureSwitched: (next: PostureState, source: 'auto' | 'manual') => void;
   onStage1AutoCaught: () => string;
   onStage2Triggered: () => void;
   pauseSheetOpen: boolean;
@@ -37,7 +73,12 @@ interface UseStillSessionOptions {
 
 export function useStillSession({
   settings,
-  onAddCalmSecond,
+  calibration,
+  onUpdateCalibration,
+  onRhythmSecond,
+  onFaceTouchDetected,
+  onReliefMoveDetected,
+  onPostureSwitched,
   onStage1AutoCaught,
   onStage2Triggered,
   pauseSheetOpen,
@@ -45,22 +86,47 @@ export function useStillSession({
   pipWindow,
 }: UseStillSessionOptions) {
   const videoRef = useRef<HTMLVideoElement | null>(null);
+  const secondaryVideoRef = useRef<HTMLVideoElement | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
   const engineRef = useRef<LocalVisionEngine | null>(null);
   const wakeLockRef = useRef<WakeLockController | null>(null);
+  const dualCamRef = useRef<DualCameraMonitor | null>(null);
+  if (!dualCamRef.current) {
+    dualCamRef.current = new DualCameraMonitor();
+  }
+  const processorRef = useRef<RhythmSignalProcessor | null>(null);
+  if (!processorRef.current) {
+    processorRef.current = new RhythmSignalProcessor(calibration);
+  }
 
   const settingsRef = useRef(settings);
   settingsRef.current = settings;
+  const calibrationRef = useRef(calibration);
+  calibrationRef.current = calibration;
+  const onUpdateCalibrationRef = useRef(onUpdateCalibration);
+  onUpdateCalibrationRef.current = onUpdateCalibration;
   const pauseSheetOpenRef = useRef(pauseSheetOpen);
   pauseSheetOpenRef.current = pauseSheetOpen;
   const pipActiveRef = useRef(pipActive);
   pipActiveRef.current = pipActive;
-  const onAddCalmSecondRef = useRef(onAddCalmSecond);
-  onAddCalmSecondRef.current = onAddCalmSecond;
+
+  const onRhythmSecondRef = useRef(onRhythmSecond);
+  onRhythmSecondRef.current = onRhythmSecond;
+  const onFaceTouchRef = useRef(onFaceTouchDetected);
+  onFaceTouchRef.current = onFaceTouchDetected;
+  const onReliefMoveRef = useRef(onReliefMoveDetected);
+  onReliefMoveRef.current = onReliefMoveDetected;
+  const onPostureSwitchedRef = useRef(onPostureSwitched);
+  onPostureSwitchedRef.current = onPostureSwitched;
   const onStage1AutoCaughtRef = useRef(onStage1AutoCaught);
   onStage1AutoCaughtRef.current = onStage1AutoCaught;
   const onStage2TriggeredRef = useRef(onStage2Triggered);
   onStage2TriggeredRef.current = onStage2Triggered;
+
+  // Sync calibration changes into processor
+  useEffect(() => {
+    processorRef.current?.applyCalibration(calibration);
+  }, [calibration]);
 
   const [status, setStatus] = useState<EngineStatus>('idle');
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
@@ -68,18 +134,33 @@ export function useStillSession({
   const [dwellSec, setDwellSec] = useState(0);
   const [stage1AutoCatch, setStage1AutoCatch] = useState<Stage1AutoCatch | null>(null);
   const [welcomeBack, setWelcomeBack] = useState<WelcomeBackPrompt | null>(null);
+  const [cameraAngleWarning, setCameraAngleWarning] = useState<CameraAngleWarning | null>(null);
   const [whisper, setWhisper] = useState<WhisperToast | null>(null);
   const [frameGeometry, setFrameGeometry] = useState<FrameGeometry | null>(null);
   const [availableCameras, setAvailableCameras] = useState<CameraDeviceOption[]>([]);
+  const [inMeetingMode, setInMeetingMode] = useState(false);
+  const inMeetingModeRef = useRef(inMeetingMode);
+  inMeetingModeRef.current = inMeetingMode;
+  const [cameraOn, setCameraOn] = useState(false);
+  const cameraOnRef = useRef(cameraOn);
+  cameraOnRef.current = cameraOn;
+  const [rhythm, setRhythm] = useState<LiveRhythmState>(() =>
+    processorRef.current!.getState(settings)
+  );
+  const rhythmRef = useRef(rhythm);
+  rhythmRef.current = rhythm;
+  const lastFrameRef = useRef<FrameGeometry | null>(null);
+
   const [diagnostics, setDiagnostics] = useState<VisionDiagnostics>({
     delegate: null,
     fps: 0,
     faceState: 'away',
+    poseActive: false,
     sideAngle: false,
     topDownAngle: false,
     cameraState: 'ended',
     cameraStalled: false,
-    cameraLabel: undefined,
+    cameraLabel: '',
     detectCount: 0,
     handsCount: 0,
     modelsCached: false,
@@ -105,19 +186,49 @@ export function useStillSession({
   const fpsSamplesRef = useRef<number[]>([]);
   const testGlowTimerRef = useRef<number | null>(null);
   const whisperTimerRef = useRef<number | null>(null);
+  const welcomeBackTimerRef = useRef<number | null>(null);
   const welcomeBackRef = useRef<WelcomeBackPrompt | null>(null);
   welcomeBackRef.current = welcomeBack;
 
-  const showWhisper = useCallback((message: string, undoEventId?: string, durationMs = 5500) => {
-    if (whisperTimerRef.current) {
-      window.clearTimeout(whisperTimerRef.current);
+  // Camera angle guard & lightweight telemetry refs
+  const cameraAngleWarningRef = useRef<CameraAngleWarning | null>(null);
+  cameraAngleWarningRef.current = cameraAngleWarning;
+  const badAngleSinceMsRef = useRef<number | null>(null);
+  const goodAngleSinceMsRef = useRef<number | null>(null);
+  const angleWarningAckedRef = useRef(false);
+  const wasSpeakingRef = useRef(false);
+  const lastPosturePromptCreatedAtRef = useRef(0);
+  const lastZonePoseRef = useRef<HandPoseSnapshot | null>(null);
+
+  const triggerWelcomeBackToast = useCallback((prompt: WelcomeBackPrompt) => {
+    if (welcomeBackTimerRef.current) {
+      window.clearTimeout(welcomeBackTimerRef.current);
     }
-    setWhisper({ id: Date.now(), message, undoEventId });
-    whisperTimerRef.current = window.setTimeout(() => {
-      setWhisper(null);
-      whisperTimerRef.current = null;
-    }, durationMs);
+    setWelcomeBack(prompt);
+    welcomeBackTimerRef.current = window.setTimeout(() => {
+      setWelcomeBack(null);
+      welcomeBackTimerRef.current = null;
+    }, WELCOME_BACK_TOAST_MS);
   }, []);
+
+  const showWhisper = useCallback(
+    (
+      message: string,
+      undoEventId?: string,
+      durationMs = 5500,
+      falseAlarmEventId?: string
+    ) => {
+      if (whisperTimerRef.current) {
+        window.clearTimeout(whisperTimerRef.current);
+      }
+      setWhisper({ id: Date.now(), message, undoEventId, falseAlarmEventId });
+      whisperTimerRef.current = window.setTimeout(() => {
+        setWhisper(null);
+        whisperTimerRef.current = null;
+      }, durationMs);
+    },
+    []
+  );
 
   const dismissWhisper = useCallback(() => {
     if (whisperTimerRef.current) {
@@ -126,6 +237,31 @@ export function useStillSession({
     }
     setWhisper(null);
   }, []);
+
+  const refreshCameras = useCallback(async () => {
+    if (!navigator.mediaDevices?.enumerateDevices) return;
+    try {
+      const devices = await navigator.mediaDevices.enumerateDevices();
+      const cams = devices
+        .filter((d) => d.kind === 'videoinput')
+        .map((d, idx) => ({
+          deviceId: d.deviceId,
+          label: d.label || `Camera ${idx + 1}`,
+        }));
+      setAvailableCameras(cams);
+    } catch {
+      // ignore
+    }
+  }, []);
+
+  useEffect(() => {
+    void refreshCameras();
+    const md = navigator.mediaDevices;
+    if (!md?.addEventListener) return;
+    const onChange = () => void refreshCameras();
+    md.addEventListener('devicechange', onChange);
+    return () => md.removeEventListener('devicechange', onChange);
+  }, [refreshCameras]);
 
   // Check offline cache status on mount
   useEffect(() => {
@@ -144,7 +280,6 @@ export function useStillSession({
     };
   }, []);
 
-  // Initialize WakeLockController once
   useEffect(() => {
     const controller = new WakeLockController((wakeLockActive) => {
       setDiagnostics((d) => ({ ...d, wakeLockActive }));
@@ -155,31 +290,6 @@ export function useStillSession({
       wakeLockRef.current = null;
     };
   }, []);
-
-  const refreshCameras = useCallback(async () => {
-    if (!navigator.mediaDevices?.enumerateDevices) return;
-    try {
-      const devices = await navigator.mediaDevices.enumerateDevices();
-      const cams = devices
-        .filter((d) => d.kind === 'videoinput')
-        .map((d, idx) => ({
-          deviceId: d.deviceId,
-          label: d.label || `Camera ${idx + 1}`,
-        }));
-      setAvailableCameras(cams);
-    } catch {
-      // ignore enumeration errors before permission
-    }
-  }, []);
-
-  useEffect(() => {
-    void refreshCameras();
-    const md = navigator.mediaDevices;
-    if (md?.addEventListener) {
-      md.addEventListener('devicechange', refreshCameras);
-      return () => md.removeEventListener('devicechange', refreshCameras);
-    }
-  }, [refreshCameras]);
 
   const stopCameraTracks = useCallback(() => {
     const video = videoRef.current;
@@ -219,21 +329,32 @@ export function useStillSession({
 
   const stopSession = useCallback(() => {
     runningRef.current = false;
+    cameraOnRef.current = false;
     if (rafRef.current !== null) {
       cancelAnimationFrame(rafRef.current);
       rafRef.current = null;
     }
     stopCameraTracks();
+    dualCamRef.current?.stop();
     engineRef.current?.resetCache();
     void wakeLockRef.current?.disable();
     resetDwellState();
     setFrameGeometry(null);
+    lastFrameRef.current = null;
+    setCameraAngleWarning(null);
+    badAngleSinceMsRef.current = null;
+    goodAngleSinceMsRef.current = null;
+    angleWarningAckedRef.current = false;
+    setInMeetingMode(false);
+    setCameraOn(false);
     setStatus('idle');
     setErrorMessage(null);
+    setRhythm((prev) => ({ ...prev, isSpeaking: false }));
     setDiagnostics((d) => ({
       ...d,
       fps: 0,
       faceState: 'away',
+      poseActive: false,
       sideAngle: false,
       topDownAngle: false,
       cameraState: 'ended',
@@ -243,7 +364,7 @@ export function useStillSession({
   }, [resetDwellState, stopCameraTracks]);
 
   const stepDetection = useCallback(() => {
-    if (!runningRef.current) return;
+    if (!runningRef.current || !cameraOnRef.current) return;
 
     const now = performance.now();
     const wallNow = Date.now();
@@ -280,14 +401,10 @@ export function useStillSession({
 
     if (!video || !engine || !engine.isReady) return;
 
-    // CRITICAL iPadOS Safari PiP Fix:
-    // Entering Picture-in-Picture on the secondary PiP <video> causes Safari WebKit to pause
-    // other <video> elements on the page! Auto-resume the camera <video> immediately if paused.
     if (video.paused && runningRef.current) {
       video.play().catch(() => {});
     }
 
-    // Track whether video.currentTime is actually advancing (detects silent OS camera freezes)
     if (video.currentTime !== lastVideoTimeRef.current) {
       lastVideoTimeRef.current = video.currentTime;
       lastFrameAdvanceMsRef.current = now;
@@ -320,8 +437,8 @@ export function useStillSession({
     if (!frame) return;
 
     detectCountRef.current += 1;
+    lastFrameRef.current = frame;
 
-    // Measure rolling FPS
     fpsSamplesRef.current.push(now);
     while (
       fpsSamplesRef.current.length > 0 &&
@@ -349,6 +466,7 @@ export function useStillSession({
       delegate: engine.activeDelegate,
       fps: Math.round(measuredFps * 10) / 10,
       faceState,
+      poseActive: frame.upperBody.posePresent,
       sideAngle: frame.sideAngle,
       topDownAngle: frame.topDownAngle,
       cameraState: 'live',
@@ -357,12 +475,78 @@ export function useStillSession({
       handsCount,
     }));
 
-    // Track stepping away >= 5 minutes -> Welcome Back check-in on return
+    // Step Still signal processor (visual talking, dual-camera sit/stand, neck comfort, silent face touches)
+    if (processorRef.current) {
+      const secondaryCam =
+        s.workContext === 'desk' && s.dualCameraSitStand && dualCamRef.current
+          ? dualCamRef.current.sample(now)
+          : null;
+
+      const nextRhythm = processorRef.current.step(
+        frame,
+        dt,
+        s,
+        calibrationRef.current,
+        {
+          secondaryCam,
+          dualCameraActive: Boolean(dualCamRef.current?.isActive),
+          secondaryCameraLabel: dualCamRef.current?.label || '',
+          inMeetingMode: inMeetingModeRef.current,
+        },
+        {
+          onFaceTouch: (region) => onFaceTouchRef.current(region),
+          onReliefMove: (kind) => onReliefMoveRef.current(kind),
+          onPostureAutoSwitched: (next) => {
+            onPostureSwitchedRef.current(next, 'auto');
+            showWhisper(
+              next === 'standing'
+                ? 'Switched to Standing automatically'
+                : 'Switched to Sitting automatically',
+              undefined,
+              3200
+            );
+          },
+          onLearnPostureCalibration: (patch) => onUpdateCalibrationRef.current(patch),
+        },
+        now,
+        wallNow
+      );
+      rhythmRef.current = nextRhythm;
+      setRhythm(nextRhythm);
+
+      // Lightweight diagnostic telemetry for visual speaking & posture prompts
+      if (nextRhythm.isSpeaking && !wasSpeakingRef.current) {
+        wasSpeakingRef.current = true;
+        appendTelemetry('speaking-start', `Speaking (${nextRhythm.speakingSource})`, {
+          lips: nextRhythm.lipTransitions,
+          src: nextRhythm.speakingSource,
+        });
+      } else if (!nextRhythm.isSpeaking) {
+        wasSpeakingRef.current = false;
+      }
+
+      if (
+        nextRhythm.pendingPosturePrompt &&
+        nextRhythm.pendingPosturePrompt.createdAt !== lastPosturePromptCreatedAtRef.current
+      ) {
+        lastPosturePromptCreatedAtRef.current = nextRhythm.pendingPosturePrompt.createdAt;
+        appendTelemetry(
+          'posture-prompt',
+          `Suggested ${nextRhythm.pendingPosturePrompt.candidate}`,
+          {
+            reason: nextRhythm.pendingPosturePrompt.reason,
+            dualCam: nextRhythm.dualCameraActive,
+          }
+        );
+      }
+    }
+
+    // Track stepping away >= 5 minutes -> non-blocking 20-second Welcome Back whisper on return
     if (frame.facePresent) {
       if (awaySinceMsRef.current !== null) {
         const awayMs = wallNow - awaySinceMsRef.current;
-        if (awayMs >= WELCOME_BACK_THRESHOLD_MS && !welcomeBackRef.current) {
-          setWelcomeBack({
+        if (awayMs >= WELCOME_BACK_THRESHOLD_MS) {
+          triggerWelcomeBackToast({
             awayMinutes: Math.max(5, Math.round(awayMs / 60_000)),
             reason: 'stepped-away',
           });
@@ -376,13 +560,81 @@ export function useStillSession({
       }
     }
 
-    // Two-stage gentle alerting logic (paused while PauseSheet or WelcomeBack is open)
-    if (!pauseSheetOpenRef.current && !welcomeBackRef.current) {
+    // Proactive camera-angle tip: NEVER pauses brow tracking or alerts — just gently notifies if the angle shifts noticeably worse than your normal view
+    if (frame.facePresent && !frame.usingOcclusionCache && !angleWarningAckedRef.current) {
+      const cal = calibrationRef.current;
+      const sideLimit =
+        cal.acceptedYawSymmetry !== null && cal.acceptedYawSymmetry !== undefined
+          ? Math.max(0.36, cal.acceptedYawSymmetry - 0.14)
+          : 0.54;
+      const topDownLimit =
+        cal.acceptedTopDownStrength !== null && cal.acceptedTopDownStrength !== undefined
+          ? Math.min(0.75, cal.acceptedTopDownStrength + 0.16)
+          : 0.48;
+
+      const badReason: CameraAngleWarning['reason'] | null = frame.faceEdgeClipped
+        ? 'edge'
+        : frame.yawSymmetry < sideLimit
+          ? 'side'
+          : frame.topDownStrength >= topDownLimit
+            ? 'top-down'
+            : null;
+
+      if (badReason) {
+        goodAngleSinceMsRef.current = null;
+        if (badAngleSinceMsRef.current === null) {
+          badAngleSinceMsRef.current = now;
+        } else if (
+          !cameraAngleWarningRef.current &&
+          now - badAngleSinceMsRef.current >= BAD_ANGLE_HOLD_MS
+        ) {
+          const label =
+            badReason === 'top-down'
+              ? 'Camera looks angled steeply from above'
+              : badReason === 'edge'
+                ? 'Your face is near the edge of the camera frame'
+                : 'Camera looks angled off to the side';
+          const warn: CameraAngleWarning = {
+            reason: badReason,
+            label,
+            sinceMs: wallNow,
+          };
+          setCameraAngleWarning(warn);
+          appendTelemetry('camera-angle-warn', label, {
+            reason: badReason,
+            yawSym: Number(frame.yawSymmetry.toFixed(2)),
+            sideLimit: Number(sideLimit.toFixed(2)),
+            topDown: Number(frame.topDownStrength.toFixed(2)),
+          });
+        }
+      } else {
+        badAngleSinceMsRef.current = null;
+        if (cameraAngleWarningRef.current) {
+          if (goodAngleSinceMsRef.current === null) {
+            goodAngleSinceMsRef.current = now;
+          } else if (now - goodAngleSinceMsRef.current >= GOOD_ANGLE_CLEAR_MS) {
+            setCameraAngleWarning(null);
+            goodAngleSinceMsRef.current = null;
+          }
+        }
+      }
+    } else if (!frame.facePresent) {
+      badAngleSinceMsRef.current = null;
+    }
+
+    // Classic Still two-stage gentle brow awareness alerting logic (never paused by camera-angle tip or welcomeBack toast!)
+    if (!pauseSheetOpenRef.current) {
       if (frame.handInZone) {
         lastHandInZoneMsRef.current = now;
         const nextDwell = Math.min(s.stage2DwellSec + 1.5, dwellRef.current + dt);
         dwellRef.current = nextDwell;
         setDwellSec(nextDwell);
+        if (frame.poseSnapshot) {
+          lastZonePoseRef.current = {
+            ...frame.poseSnapshot,
+            dwellSec: Number(nextDwell.toFixed(2)),
+          };
+        }
 
         if (stage1FiredRef.current) {
           stage1ClearedAtRef.current = null;
@@ -394,7 +646,6 @@ export function useStillSession({
           });
         }
 
-        // Stage 1 trigger (~1.2s default)
         if (
           s.stage1Enabled &&
           !stage1FiredRef.current &&
@@ -407,6 +658,15 @@ export function useStillSession({
           if (s.soundEnabled) {
             playSingingBowl('gentle');
           }
+          if (s.desktopVisualBanner) {
+            fireVisualDesktopBanner('stage1', s.userName);
+          }
+          appendTelemetry('stage1', 'Stage 1 gentle cue', {
+            dwell: Number(nextDwell.toFixed(2)),
+            ratio: frame.closestRatio !== null ? Number(frame.closestRatio.toFixed(2)) : null,
+            side: frame.sideAngle,
+            topDown: Number(frame.topDownStrength.toFixed(2)),
+          });
           setStage1AutoCatch({
             startedAt: wallNow,
             handClearedAt: null,
@@ -414,7 +674,6 @@ export function useStillSession({
           });
         }
 
-        // Stage 2 trigger (~2.6s default)
         const effectiveStage2 = Math.max(s.stage2DwellSec, s.stage1DwellSec + 0.5);
         if (s.stage2Enabled && nextDwell >= effectiveStage2) {
           dwellRef.current = 0;
@@ -423,6 +682,15 @@ export function useStillSession({
           setDwellSec(0);
           setStage1AutoCatch(null);
           setEdgeGlowActive(false);
+          if (s.desktopVisualBanner) {
+            fireVisualDesktopBanner('stage2', s.userName);
+          }
+          appendTelemetry('stage2', 'Stage 2 pause sheet opened', {
+            dwell: Number(nextDwell.toFixed(2)),
+            ratio: frame.closestRatio !== null ? Number(frame.closestRatio.toFixed(2)) : null,
+            side: frame.sideAngle,
+            topDown: Number(frame.topDownStrength.toFixed(2)),
+          });
           onStage2TriggeredRef.current();
         }
       } else {
@@ -453,6 +721,15 @@ export function useStillSession({
             setStage1AutoCatch(null);
             setEdgeGlowActive(false);
             const eventId = onStage1AutoCaughtRef.current();
+            if (lastZonePoseRef.current) {
+              appendPoseSample({
+                eventId,
+                outcome: 'real-autocatch',
+                cameraLabel: streamRef.current?.getVideoTracks()[0]?.label || '',
+                pose: lastZonePoseRef.current,
+              });
+            }
+            appendTelemetry('auto-catch', 'Stage 1 auto-caught redirect');
             showWhisper('Hand lowered · urge redirected', eventId, 6500);
           } else {
             setStage1AutoCatch({
@@ -472,8 +749,6 @@ export function useStillSession({
     rafRef.current = requestAnimationFrame(runLoop);
   }, [stepDetection]);
 
-  // Whenever PiP activates, immediately verify camera <video> wasn't paused by Safari
-  // and drive detection via BOTH Document PiP's unthrottled rAF AND a 250ms interval!
   useEffect(() => {
     if (status !== 'running' || !pipActive) return;
 
@@ -487,7 +762,6 @@ export function useStillSession({
     const t1 = window.setTimeout(resumeCam, 100);
     const t2 = window.setTimeout(resumeCam, 400);
 
-    // 1. If Document PiP window is open (desktop Chrome/Edge), run its unthrottled rAF
     let pipRafId: number | null = null;
     if (pipWindow && !pipWindow.closed) {
       const tickPipRaf = () => {
@@ -498,7 +772,6 @@ export function useStillSession({
       pipRafId = pipWindow.requestAnimationFrame(tickPipRaf);
     }
 
-    // 2. Interval backup for Video PiP (iPadOS / macOS Safari)
     const id = window.setInterval(() => {
       resumeCam();
       stepDetection();
@@ -514,15 +787,10 @@ export function useStillSession({
     };
   }, [status, pipActive, pipWindow, stepDetection]);
 
-  /**
-   * CRITICAL iPadOS Safari Fix:
-   * Request getUserMedia and unlock Web Audio IMMEDIATELY inside the user tap gesture
-   * BEFORE awaiting MediaPipe WASM / .task model loading.
-   */
   const startSession = useCallback(
     async (overrideCameraId?: string) => {
       if (
-        runningRef.current ||
+        (runningRef.current && cameraOnRef.current) ||
         status === 'requesting-camera' ||
         status === 'loading-models' ||
         status === 'choosing-camera'
@@ -530,7 +798,6 @@ export function useStillSession({
         return;
       }
 
-      // 1. Unlock Web Audio synchronously inside user tap
       unlockAudio();
       setErrorMessage(null);
       setStatus('requesting-camera');
@@ -538,7 +805,7 @@ export function useStillSession({
       if (!navigator.mediaDevices?.getUserMedia) {
         setStatus('error');
         setErrorMessage(
-          'Camera access is unavailable in this browser context. Open Still over HTTPS in Safari or Chrome.'
+          'Camera access is unavailable in this browser. Open Still over HTTPS in Chrome, Edge, or Safari.'
         );
         return;
       }
@@ -618,17 +885,17 @@ export function useStillSession({
 
       let stream: MediaStream;
       try {
-        // 2. Request getUserMedia immediately on tap BEFORE loading models
         stream = await navigator.mediaDevices.getUserMedia(buildConstraints(desiredDeviceId));
       } catch (err) {
+        // If their external Logitech camera is unplugged (e.g. in a meeting room or on bed), fall back smoothly to laptop webcam
         if (desiredDeviceId) {
           try {
             stream = await navigator.mediaDevices.getUserMedia(buildConstraints(''));
           } catch (fallbackErr) {
             const msg =
               fallbackErr instanceof DOMException && fallbackErr.name === 'NotAllowedError'
-                ? 'Camera permission was declined. Enable camera access in browser settings to watch locally.'
-                : 'Could not open the front camera. Make sure no other app is holding it exclusively.';
+                ? 'Camera permission was declined. Enable camera access in your browser settings to watch locally.'
+                : 'Could not open your camera. Make sure no other app is holding it exclusively.';
             setStatus('error');
             setErrorMessage(msg);
             return;
@@ -636,14 +903,15 @@ export function useStillSession({
         } else {
           const msg =
             err instanceof DOMException && err.name === 'NotAllowedError'
-              ? 'Camera permission was declined. Enable camera access in browser settings to watch locally.'
-              : 'Could not open the front camera. Make sure no other app is holding it exclusively.';
+              ? 'Camera permission was declined. Enable camera access in your browser settings to watch locally.'
+              : 'Could not open your camera. Make sure no other app is holding it exclusively.';
           setStatus('error');
           setErrorMessage(msg);
           return;
         }
       }
 
+      // Now that permission is granted, refresh labeled camera list (e.g. Logitech vs MacBook FaceTime)
       void refreshCameras();
 
       const video = videoRef.current;
@@ -651,10 +919,8 @@ export function useStillSession({
         await attachAndWaitForFrame(video, stream, 1500);
       }
 
-      // 3. Request Screen Wake Lock
       void wakeLockRef.current?.enable();
 
-      // 4. Load local MediaPipe FaceLandmarker + HandLandmarker (GPU -> CPU fallback)
       setStatus('loading-models');
       try {
         if (!engineRef.current) {
@@ -680,9 +946,9 @@ export function useStillSession({
         return;
       }
 
-      // 5. Automatic front-facing multi-camera selection:
-      // When in Automatic mode and 2+ physical cameras are connected (e.g. side MacBook + front Logitech),
-      // inspect each camera briefly and choose the one most directly in front of the user's face.
+      // Automatic front-facing camera selection:
+      // When in Automatic mode and 2+ cameras are connected (e.g. side MacBook + front Logitech),
+      // inspect each camera briefly and choose the one most directly in front of the user's face!
       let autoPickedNotice: string | null = null;
       if (!desiredDeviceId && video && engineRef.current && navigator.mediaDevices?.enumerateDevices) {
         try {
@@ -699,11 +965,13 @@ export function useStillSession({
             const initialDeviceId = initialTrack?.getSettings?.().deviceId || '';
             const initialLabel = initialTrack?.label || 'Camera 1';
 
+            // 1. Score the already-open stream first
             const initialEval = await scoreVideoFrontFacing(engineRef.current, video);
             let bestStream: MediaStream = stream;
             let bestScore = initialEval.faceFound ? initialEval.frontScore : -1;
             let bestLabel = initialLabel;
 
+            // 2. Probe each remaining candidate camera briefly
             for (const cam of candidates) {
               if (cam.deviceId === initialDeviceId) continue;
               let probeStream: MediaStream | null = null;
@@ -719,13 +987,12 @@ export function useStillSession({
                     stopStreamQuietly(bestStream);
                     bestStream = probeStream;
                     bestScore = score;
-                    bestLabel =
-                      probeStream.getVideoTracks()[0]?.label || cam.label || 'Front camera';
-                    probeStream = null;
+                    bestLabel = probeStream.getVideoTracks()[0]?.label || cam.label || 'Front camera';
+                    probeStream = null; // keep open as winner
                   }
                 }
               } catch {
-                // Skip busy or sleeping cameras
+                // Skip cameras that cannot be opened (e.g. busy or sleeping Continuity Camera)
               } finally {
                 if (probeStream) {
                   stopStreamQuietly(probeStream);
@@ -736,11 +1003,11 @@ export function useStillSession({
             stream = bestStream;
             await attachAndWaitForFrame(video, stream, 900);
             if (bestScore >= 0) {
-              autoPickedNotice = `Using ${bestLabel} · best front view of ${candidates.length} cameras`;
+              autoPickedNotice = `Using ${formatCameraLabel(bestLabel)} · best front view of ${candidates.length} cameras`;
             }
           }
         } catch {
-          // Proceed gracefully with open stream
+          // If enumeration/probing fails, proceed gracefully with the open stream
         }
       }
 
@@ -766,34 +1033,21 @@ export function useStillSession({
       }
 
       if (video) {
-        video.srcObject = stream;
-        video.muted = true;
-        video.playsInline = true;
-        // Auto-resume immediately if Safari pauses the camera video when PiP opens!
         video.onpause = () => {
-          if (runningRef.current) {
+          if (runningRef.current && cameraOnRef.current) {
             window.setTimeout(() => {
-              if (runningRef.current && video.paused) {
+              if (runningRef.current && cameraOnRef.current && video.paused) {
                 video.play().catch(() => {});
               }
             }, 60);
           }
         };
-        try {
-          await video.play();
-        } catch {
-          await new Promise<void>((resolve) => {
-            const onMeta = () => {
-              video.removeEventListener('loadedmetadata', onMeta);
-              video.play().catch(() => {}).finally(resolve);
-            };
-            video.addEventListener('loadedmetadata', onMeta);
-          });
-        }
       }
 
-      // 6. Start 4 FPS detection loop (driven by rAF + requestVideoFrameCallback if supported)
+      engineRef.current?.resetCache();
       runningRef.current = true;
+      cameraOnRef.current = true;
+      setCameraOn(true);
       lastDetectMsRef.current = 0;
       lastVideoTimeRef.current = -1;
       lastFrameAdvanceMsRef.current = performance.now();
@@ -801,17 +1055,72 @@ export function useStillSession({
       lastFaceSeenMsRef.current = Date.now();
       awaySinceMsRef.current = null;
       fpsSamplesRef.current = [];
+      processorRef.current?.resetSession(calibrationRef.current);
       resetDwellState();
-      setStatus('running');
-      if (autoPickedNotice) {
-        showWhisper(autoPickedNotice, undefined, 4500);
+      setCameraAngleWarning(null);
+      badAngleSinceMsRef.current = null;
+      goodAngleSinceMsRef.current = null;
+      angleWarningAckedRef.current = false;
+      if (welcomeBackTimerRef.current) {
+        window.clearTimeout(welcomeBackTimerRef.current);
+        welcomeBackTimerRef.current = null;
       }
+      setWelcomeBack(null);
+      appendTelemetry('session-start', 'Session started', {
+        cam: formatCameraLabel(videoTrack?.label),
+        desk: settingsRef.current.workContext,
+      });
+
+      setStatus('running');
       rafRef.current = requestAnimationFrame(runLoop);
 
-      // Attach requestVideoFrameCallback on camera video so real camera frames directly drive detection
+      // Start lightweight secondary physical camera (320x240 @ 2 FPS) at desk for dual-camera sit/stand
+      if (
+        settingsRef.current.workContext === 'desk' &&
+        settingsRef.current.dualCameraSitStand &&
+        secondaryVideoRef.current &&
+        dualCamRef.current &&
+        navigator.mediaDevices?.enumerateDevices
+      ) {
+        const primaryDeviceId = videoTrack?.getSettings?.().deviceId || '';
+        void navigator.mediaDevices
+          .enumerateDevices()
+          .then((devices) => {
+            if (
+              !runningRef.current ||
+              !cameraOnRef.current ||
+              !secondaryVideoRef.current ||
+              !dualCamRef.current
+            ) {
+              return;
+            }
+            const isVirtualOrDesk = (label: string) =>
+              /desk view|virtual|obs|snap camera|ndi|mmhmm|loom/i.test(label);
+            const otherCam = devices.find(
+              (d) =>
+                d.kind === 'videoinput' &&
+                d.deviceId &&
+                d.deviceId !== primaryDeviceId &&
+                !isVirtualOrDesk(d.label || '')
+            );
+            if (otherCam) {
+              void dualCamRef.current.start(
+                otherCam.deviceId,
+                otherCam.label || 'Second camera',
+                secondaryVideoRef.current
+              );
+            }
+          })
+          .catch(() => {});
+      }
+
+      if (autoPickedNotice) {
+        showWhisper(autoPickedNotice, undefined, 5000);
+      }
+
       if (video && typeof video.requestVideoFrameCallback === 'function') {
         const onVideoFrame = () => {
-          if (!runningRef.current) return;
+          if (!runningRef.current || !cameraOnRef.current) return;
           lastFrameAdvanceMsRef.current = performance.now();
           stepDetection();
           rvfcRef.current = video.requestVideoFrameCallback?.(onVideoFrame) ?? null;
@@ -822,6 +1131,50 @@ export function useStillSession({
     [refreshCameras, resetDwellState, runLoop, showWhisper, status, stepDetection, stopCameraTracks]
   );
 
+  // Camera on/off switch
+  const toggleCamera = useCallback(() => {
+    if (cameraOnRef.current) {
+      stopSession();
+    } else {
+      void startSession();
+    }
+  }, [startSession, stopSession]);
+
+  // Dynamically react when user toggles dualCameraSitStand or switches Desk vs Away while running
+  useEffect(() => {
+    if (status !== 'running' || !cameraOn) return;
+    if (settings.workContext !== 'desk' || !settings.dualCameraSitStand) {
+      dualCamRef.current?.stop();
+      return;
+    }
+    if (dualCamRef.current?.isActive || !secondaryVideoRef.current) return;
+    const primaryDeviceId = streamRef.current?.getVideoTracks()[0]?.getSettings?.().deviceId || '';
+    if (!navigator.mediaDevices?.enumerateDevices) return;
+    void navigator.mediaDevices
+      .enumerateDevices()
+      .then((devices) => {
+        if (!runningRef.current || !cameraOnRef.current || !secondaryVideoRef.current || !dualCamRef.current) return;
+        const isVirtualOrDesk = (label: string) =>
+          /desk view|virtual|obs|snap camera|ndi|mmhmm|loom/i.test(label);
+        const otherCam = devices.find(
+          (d) =>
+            d.kind === 'videoinput' &&
+            d.deviceId &&
+            d.deviceId !== primaryDeviceId &&
+            !isVirtualOrDesk(d.label || '')
+        );
+        if (otherCam) {
+          void dualCamRef.current.start(
+            otherCam.deviceId,
+            otherCam.label || 'Second camera',
+            secondaryVideoRef.current
+          );
+        }
+      })
+      .catch(() => {});
+  }, [status, cameraOn, settings.workContext, settings.dualCameraSitStand]);
+
+  // Switch cameras seamlessly (or pass '' to re-scan all cameras and pick the front-facing one)
   const switchCamera = useCallback(
     async (deviceId: string) => {
       if (!runningRef.current) return;
@@ -833,21 +1186,31 @@ export function useStillSession({
     [startSession, stopSession]
   );
 
-  // Cumulative calm time ticker (ticks every 1s while actively running & face present recently)
+  // 1-second tick for cumulative calm time, sitting/standing time, restlessness & forward-lean seconds
   useEffect(() => {
     if (status !== 'running') return;
     const interval = window.setInterval(() => {
-      if (pauseSheetOpenRef.current || welcomeBackRef.current) return;
+      if (pauseSheetOpenRef.current || !cameraOnRef.current) return;
       if (document.visibilityState !== 'visible' && !pipActiveRef.current) return;
       const sinceFace = Date.now() - lastFaceSeenMsRef.current;
       if (sinceFace <= AWAY_PAUSE_CALM_MS) {
-        onAddCalmSecondRef.current();
+        const cur = rhythmRef.current;
+        const s = settingsRef.current;
+        const talkingOrMeeting = cur.isSpeaking || inMeetingModeRef.current;
+        onRhythmSecondRef.current({
+          postureState: cur.postureState,
+          trackPosture: s.workContext === 'desk' && s.sitStandGuidanceEnabled,
+          restlessnessScore: cur.restlessnessScore,
+          isRestless: !talkingOrMeeting && cur.restlessnessScore >= s.restlessnessThreshold,
+          isForwardLean: cur.forwardLeanPct >= 14,
+          shoulderGuardPct: cur.shoulderGuardPct,
+        });
       }
     }, 1000);
     return () => window.clearInterval(interval);
   }, [status]);
 
-  // Visibility change handler for Welcome Back check-in after 5-min walks / screen lock
+  // Visibility change handler for non-blocking 20-second Welcome Back whisper
   useEffect(() => {
     const onVisibility = () => {
       if (!runningRef.current) return;
@@ -858,46 +1221,239 @@ export function useStillSession({
       } else if (document.visibilityState === 'visible') {
         const hiddenAt = hiddenAtMsRef.current;
         hiddenAtMsRef.current = null;
-        if (hiddenAt && !pipActiveRef.current) {
+        if (hiddenAt && !pipActiveRef.current && cameraOnRef.current) {
           const awayMs = Date.now() - hiddenAt;
           if (awayMs >= WELCOME_BACK_THRESHOLD_MS) {
-            setWelcomeBack({
+            triggerWelcomeBackToast({
               awayMinutes: Math.max(5, Math.round(awayMs / 60_000)),
               reason: 'tab-returned',
             });
           }
         }
 
-        const track = streamRef.current?.getVideoTracks()[0];
-        if (!track || track.readyState !== 'live') {
-          stopSession();
-          showWhisper('Camera paused while away · tap Begin to resume', undefined, 6000);
-        } else if (videoRef.current && videoRef.current.paused) {
-          videoRef.current.play().catch(() => {});
+        if (cameraOnRef.current) {
+          const track = streamRef.current?.getVideoTracks()[0];
+          if (!track || track.readyState !== 'live') {
+            stopSession();
+            showWhisper('Camera paused while away · tap Begin to resume', undefined, 6000);
+          } else if (videoRef.current && videoRef.current.paused) {
+            videoRef.current.play().catch(() => {});
+          }
         }
       }
     };
 
     document.addEventListener('visibilitychange', onVisibility);
     return () => document.removeEventListener('visibilitychange', onVisibility);
-  }, [showWhisper, stopSession]);
+  }, [showWhisper, stopSession, triggerWelcomeBackToast]);
 
-  // Cleanup on unmount
   useEffect(() => {
     return () => {
       runningRef.current = false;
       if (rafRef.current !== null) cancelAnimationFrame(rafRef.current);
       if (testGlowTimerRef.current) window.clearTimeout(testGlowTimerRef.current);
       if (whisperTimerRef.current) window.clearTimeout(whisperTimerRef.current);
+      if (welcomeBackTimerRef.current) window.clearTimeout(welcomeBackTimerRef.current);
       stopCameraTracks();
+      dualCamRef.current?.stop();
       engineRef.current?.dispose();
     };
   }, [stopCameraTracks]);
+
+  const toggleMeetingMode = useCallback(() => {
+    setInMeetingMode((prev) => {
+      const next = !prev;
+      showWhisper(
+        next
+          ? 'Meeting mode on · restlessness paused (eyebrow & posture still active)'
+          : 'Meeting mode off · full restlessness rhythm active',
+        undefined,
+        3600
+      );
+      return next;
+    });
+  }, [showWhisper]);
+
+  const clearSpeaking = useCallback(() => {
+    const cur = rhythmRef.current;
+    processorRef.current?.clearSpeakingOverride(20_000);
+    const updated = processorRef.current?.getState(
+      settingsRef.current,
+      Date.now(),
+      performance.now(),
+      inMeetingModeRef.current
+    );
+    if (updated) {
+      rhythmRef.current = updated;
+      setRhythm(updated);
+    }
+    wasSpeakingRef.current = false;
+    appendTelemetry('speaking-cleared', 'User dismissed false Speaking state', {
+      lips: cur.lipTransitions,
+      src: cur.speakingSource,
+    });
+    showWhisper('Cleared · paused speaking detection for 20s', undefined, 3200);
+  }, [showWhisper]);
+
+  // Manual controls for posture, calming resets, and 1-tap calibration
+  const setPostureManual = useCallback(
+    (next: PostureState) => {
+      const prev = rhythmRef.current.postureState;
+      processorRef.current?.setPostureManual(next, onUpdateCalibrationRef.current);
+      const updated = processorRef.current?.getState(
+        settingsRef.current,
+        Date.now(),
+        performance.now(),
+        inMeetingModeRef.current
+      );
+      if (updated) {
+        rhythmRef.current = updated;
+        setRhythm(updated);
+      }
+      if (prev !== next) {
+        onPostureSwitchedRef.current(next, 'manual');
+        showWhisper(
+          next === 'standing'
+            ? 'Switched to Standing · learned this view'
+            : 'Switched to Sitting · learned this view',
+          undefined,
+          3200
+        );
+      }
+    },
+    [showWhisper]
+  );
+
+  const confirmPosturePrompt = useCallback(
+    (accepted: boolean) => {
+      const candidate = rhythmRef.current.pendingPosturePrompt?.candidate ?? null;
+      processorRef.current?.resolvePosturePrompt(
+        accepted,
+        calibrationRef.current,
+        onUpdateCalibrationRef.current,
+        (next) => {
+          onPostureSwitchedRef.current(next, 'auto');
+        }
+      );
+      appendTelemetry(
+        'posture-confirm',
+        accepted ? `Accepted posture switch to ${candidate}` : `Rejected posture switch to ${candidate}`,
+        { accepted, candidate }
+      );
+      const updated = processorRef.current?.getState(
+        settingsRef.current,
+        Date.now(),
+        performance.now(),
+        inMeetingModeRef.current
+      );
+      if (updated) {
+        rhythmRef.current = updated;
+        setRhythm(updated);
+      }
+      showWhisper(
+        accepted
+          ? 'Updated & learned your desk view for next time'
+          : 'Got it — staying put and backing off for 10 min',
+        undefined,
+        3400
+      );
+    },
+    [showWhisper]
+  );
+
+  const snoozeCalmingSuggestion = useCallback(() => {
+    processorRef.current?.snoozeSuggestion(15);
+    const updated = processorRef.current?.getState(
+      settingsRef.current,
+      Date.now(),
+      performance.now(),
+      inMeetingModeRef.current
+    );
+    if (updated) {
+      rhythmRef.current = updated;
+      setRhythm(updated);
+    }
+  }, []);
+
+  const markCalmingCompleted = useCallback(() => {
+    processorRef.current?.markCalmingCompleted();
+    const updated = processorRef.current?.getState(
+      settingsRef.current,
+      Date.now(),
+      performance.now(),
+      inMeetingModeRef.current
+    );
+    if (updated) {
+      rhythmRef.current = updated;
+      setRhythm(updated);
+    }
+  }, []);
+
+  const captureNeutralPosture = useCallback(() => {
+    const f = lastFrameRef.current;
+    if (!f || !f.facePresent) {
+      showWhisper('Start your session and face the camera first to save your comfortable posture', undefined, 4000);
+      return;
+    }
+    onUpdateCalibration({
+      neutralEyeSpan: f.eyeSpan,
+      neutralShoulderSpan: f.upperBody.shoulderSpan,
+      neutralNeckGap: f.upperBody.neckGap,
+      neutralShoulderTilt: f.upperBody.shoulderTilt,
+      neutralHeadRollDeg: f.upperBody.headRollDeg,
+      updatedAt: Date.now(),
+    });
+    showWhisper('Comfortable neutral posture saved for this desk', undefined, 3600);
+  }, [onUpdateCalibration, showWhisper]);
+
+  const capturePostureReference = useCallback(
+    (which: PostureState) => {
+      const f = lastFrameRef.current;
+      if (!f || !f.facePresent || !f.upperBody.headCenter) {
+        showWhisper('Start your session first so we can capture this position', undefined, 4000);
+        return;
+      }
+      const sec = dualCamRef.current?.sample(performance.now()) ?? null;
+      if (which === 'sitting') {
+        onUpdateCalibration({
+          sitFaceY: f.upperBody.headCenter.y,
+          sitBgHash: f.upperBody.bgHash,
+          ...(sec ? { sitSecondaryHash: sec.edgeHash, sitSecondaryMassY: sec.upperMassY } : {}),
+          updatedAt: Date.now(),
+        });
+        processorRef.current?.setPostureManual('sitting');
+        showWhisper('Sitting position saved · now stand up and tap "Save standing"', undefined, 4500);
+      } else {
+        onUpdateCalibration({
+          standFaceY: f.upperBody.headCenter.y,
+          standBgHash: f.upperBody.bgHash,
+          ...(sec ? { standSecondaryHash: sec.edgeHash, standSecondaryMassY: sec.upperMassY } : {}),
+          updatedAt: Date.now(),
+        });
+        processorRef.current?.setPostureManual('standing');
+        showWhisper('Standing position saved · dual-camera detection is ready', undefined, 4500);
+      }
+      const updated = processorRef.current?.getState(
+        settingsRef.current,
+        Date.now(),
+        performance.now(),
+        inMeetingModeRef.current
+      );
+      if (updated) {
+        rhythmRef.current = updated;
+        setRhythm(updated);
+      }
+    },
+    [onUpdateCalibration, showWhisper]
+  );
 
   const triggerTestCue = useCallback(() => {
     unlockAudio();
     if (settingsRef.current.soundEnabled) {
       playSingingBowl('gentle');
+    }
+    if (settingsRef.current.desktopVisualBanner) {
+      fireVisualDesktopBanner('stage1', settingsRef.current.userName);
     }
     setEdgeGlowActive(true);
     if (testGlowTimerRef.current) {
@@ -918,12 +1474,86 @@ export function useStillSession({
     );
   }, [showWhisper]);
 
-  const cancelStage1FalseAlarm = useCallback(() => {
-    resetDwellState();
-    showWhisper('Marked as false alarm — calm time untouched', undefined, 4000);
-  }, [resetDwellState, showWhisper]);
+  const acknowledgeCameraAngle = useCallback(() => {
+    const f = lastFrameRef.current;
+    angleWarningAckedRef.current = true;
+    badAngleSinceMsRef.current = null;
+    goodAngleSinceMsRef.current = null;
+    setCameraAngleWarning(null);
+    if (f && f.facePresent) {
+      onUpdateCalibrationRef.current({
+        acceptedYawSymmetry: Number(f.yawSymmetry.toFixed(3)),
+        acceptedTopDownStrength: Number(f.topDownStrength.toFixed(3)),
+        updatedAt: Date.now(),
+      });
+    }
+    appendTelemetry('camera-angle-ack', 'Saved current camera angle as user normal view', {
+      yawSym: f ? Number(f.yawSymmetry.toFixed(2)) : null,
+      topDown: f ? Number(f.topDownStrength.toFixed(2)) : null,
+    });
+    showWhisper('Saved this as your normal camera view', undefined, 3400);
+  }, [showWhisper]);
+
+  const logFalseAlarmTelemetry = useCallback(
+    (source: string, reason?: FalseAlarmReason) => {
+      const f = lastFrameRef.current;
+      appendTelemetry(
+        reason ? 'false-alarm-tag' : 'false-alarm',
+        reason ? `Tagged false alarm: ${reason}` : `False alarm (${source})`,
+        {
+          source,
+          ...(reason ? { reason } : {}),
+          side: f ? f.sideAngle : null,
+          topDown: f ? Number(f.topDownStrength.toFixed(2)) : null,
+          ratio: f?.closestRatio !== null && f?.closestRatio !== undefined ? Number(f.closestRatio.toFixed(2)) : null,
+          cam: diagnostics.cameraLabel || null,
+        }
+      );
+    },
+    [diagnostics.cameraLabel]
+  );
+
+  const recordPoseSample = useCallback(
+    (outcome: SampleOutcome, eventId?: string) => {
+      const snap =
+        lastZonePoseRef.current ??
+        (lastFrameRef.current?.poseSnapshot
+          ? { ...lastFrameRef.current.poseSnapshot, dwellSec: Number(dwellRef.current.toFixed(2)) }
+          : null);
+      if (!snap) return;
+      appendPoseSample({
+        eventId,
+        outcome,
+        cameraLabel: diagnostics.cameraLabel || '',
+        pose: snap,
+      });
+    },
+    [diagnostics.cameraLabel]
+  );
+
+  const relabelPoseSample = useCallback(
+    (eventId: string | undefined, nextOutcome: SampleOutcome) => {
+      const updated = updatePoseSampleOutcome(eventId, nextOutcome);
+      if (!updated) {
+        recordPoseSample(nextOutcome, eventId);
+      }
+    },
+    [recordPoseSample]
+  );
+
+  const cancelStage1FalseAlarm = useCallback(
+    (falseAlarmEventId?: string) => {
+      resetDwellState();
+      showWhisper('False alarm noted', undefined, 6800, falseAlarmEventId);
+    },
+    [resetDwellState, showWhisper]
+  );
 
   const dismissWelcomeBack = useCallback(() => {
+    if (welcomeBackTimerRef.current) {
+      window.clearTimeout(welcomeBackTimerRef.current);
+      welcomeBackTimerRef.current = null;
+    }
     setWelcomeBack(null);
     lastFaceSeenMsRef.current = Date.now();
     awaySinceMsRef.current = null;
@@ -931,20 +1561,38 @@ export function useStillSession({
 
   return {
     videoRef,
+    secondaryVideoRef,
     status,
     errorMessage,
     edgeGlowActive,
     dwellSec,
     stage1AutoCatch,
     welcomeBack,
+    cameraAngleWarning,
     whisper,
     frameGeometry,
-    availableCameras,
     diagnostics,
+    rhythm,
+    availableCameras,
+    inMeetingMode,
+    cameraOn,
     startSession,
     stopSession,
     switchCamera,
+    toggleCamera,
+    toggleMeetingMode,
+    clearSpeaking,
+    setPostureManual,
+    confirmPosturePrompt,
+    snoozeCalmingSuggestion,
+    markCalmingCompleted,
+    captureNeutralPosture,
+    capturePostureReference,
     triggerTestCue,
+    acknowledgeCameraAngle,
+    logFalseAlarmTelemetry,
+    recordPoseSample,
+    relabelPoseSample,
     cancelStage1FalseAlarm,
     dismissWelcomeBack,
     dismissWhisper,

@@ -1,36 +1,56 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { EdgeGlow } from './components/EdgeGlow';
-import { NotesView } from './components/NotesView';
+import { PatternsView } from './components/PatternsView';
 import { PauseSheet } from './components/PauseSheet';
 import { PipWindowContent } from './components/PipWindowContent';
-import { ProgressView } from './components/ProgressView';
 import { SettingsView } from './components/SettingsView';
 import { TodayView } from './components/TodayView';
 import { WhatWorksView } from './components/WhatWorksView';
 import { usePictureInPicture } from './hooks/usePictureInPicture';
-import { useStillSession } from './hooks/useStillSession';
+import { useStillSession, type RhythmTickSample } from './hooks/useStillSession';
 import { unlockAudio } from './lib/audio';
+import { buildDailyStory } from './lib/patterns';
+import { requestDesktopBannerPermission, setTabAlertVisual } from './lib/visualAlerts';
 import {
   clearAllLocalData,
   createId,
+  getEmptyBucket,
   getEmptyDay,
+  getFiveMinSlotIndex,
   getLocalDateKey,
+  isIntroDismissed,
+  loadBuckets,
+  loadCalibration,
   loadDays,
+  loadDismissedSummaryDate,
   loadEvents,
   loadNotes,
   loadSettings,
   mergeBackupPayload,
+  mergeLegacySettings,
+  saveBuckets,
+  saveCalibration,
   saveDays,
+  saveDismissedSummaryDate,
   saveEvents,
   saveNotes,
   saveSettings,
+  setIntroDismissed,
   type StillBackupPayload,
 } from './lib/storage';
 import type {
   AwarenessEvent,
+  CalmingTechniqueId,
   DaySummary,
+  FaceTouchRegion,
+  FalseAlarmReason,
+  FiveMinBucket,
   NoteEntry,
+  PostureCalibration,
+  PostureState,
+  ReliefMoveKind,
+  SettingsSectionId,
   StillSettings,
   TabId,
   ThemeMode,
@@ -54,11 +74,15 @@ function getInitialTheme(): ThemeMode {
 export function App() {
   const [theme, setTheme] = useState<ThemeMode>(getInitialTheme);
   const [activeTab, setActiveTab] = useState<TabId>('today');
+  const [settingsSection, setSettingsSection] = useState<SettingsSectionId>('camera');
   const [settings, setSettings] = useState<StillSettings>(loadSettings);
+  const [calibration, setCalibration] = useState<PostureCalibration>(loadCalibration);
   const [days, setDays] = useState<Record<string, DaySummary>>(loadDays);
+  const [buckets, setBuckets] = useState<Record<string, FiveMinBucket[]>>(loadBuckets);
   const [events, setEvents] = useState<AwarenessEvent[]>(loadEvents);
   const [notes, setNotes] = useState<NoteEntry[]>(loadNotes);
-  const [calibrationOpen, setCalibrationOpen] = useState(false);
+  const [dismissedSummaryDate, setDismissedSummaryDate] = useState<string>(loadDismissedSummaryDate);
+  const [introDismissed, setIntroDismissedState] = useState<boolean>(isIntroDismissed);
   const [pipActive, setPipActive] = useState(false);
   const [pipWindowRef, setPipWindowRef] = useState<Window | null>(null);
   const [falseAlarmTimestamps, setFalseAlarmTimestamps] = useState<number[]>([]);
@@ -68,7 +92,6 @@ export function App() {
     isPreview: boolean;
   }>({ open: false, isPreview: false });
 
-  // Apply theme attribute & persist
   useEffect(() => {
     document.documentElement.setAttribute('data-theme', theme);
     try {
@@ -82,6 +105,14 @@ export function App() {
     setSettings((prev) => {
       const next = { ...prev, ...patch };
       saveSettings(next);
+      return next;
+    });
+  }, []);
+
+  const updateCalibration = useCallback((patch: Partial<PostureCalibration>) => {
+    setCalibration((prev) => {
+      const next = { ...prev, ...patch };
+      saveCalibration(next);
       return next;
     });
   }, []);
@@ -105,6 +136,27 @@ export function App() {
     });
   }, []);
 
+  const updateCurrentBucket = useCallback(
+    (updater: (cur: FiveMinBucket) => FiveMinBucket) => {
+      const now = Date.now();
+      const dateKey = getLocalDateKey(now);
+      const slotIndex = getFiveMinSlotIndex(now);
+      setBuckets((prev) => {
+        const list = prev[dateKey] ? [...prev[dateKey]] : [];
+        const idx = list.findIndex((b) => b.slotIndex === slotIndex);
+        if (idx >= 0) {
+          list[idx] = updater(list[idx]);
+        } else {
+          list.push(updater(getEmptyBucket(dateKey, slotIndex)));
+        }
+        const next = { ...prev, [dateKey]: list };
+        saveBuckets(next);
+        return next;
+      });
+    },
+    []
+  );
+
   const recordFalseAlarmMoment = useCallback(() => {
     const now = Date.now();
     setFalseAlarmTimestamps((prev) => [
@@ -113,9 +165,89 @@ export function App() {
     ]);
   }, []);
 
-  const handleAddCalmSecond = useCallback(() => {
-    updateTodaySummary((cur) => ({ ...cur, calmSeconds: cur.calmSeconds + 1 }));
-  }, [updateTodaySummary]);
+  // 1-second silent rhythm tick -> updates DaySummary & current 5-minute bucket
+  const handleRhythmSecond = useCallback(
+    (sample: RhythmTickSample) => {
+      updateTodaySummary((cur) => ({
+        ...cur,
+        calmSeconds: cur.calmSeconds + 1,
+        sittingSeconds:
+          cur.sittingSeconds + (sample.trackPosture && sample.postureState === 'sitting' ? 1 : 0),
+        standingSeconds:
+          cur.standingSeconds + (sample.trackPosture && sample.postureState === 'standing' ? 1 : 0),
+        restlessSeconds: cur.restlessSeconds + (sample.isRestless ? 1 : 0),
+        forwardLeanSeconds: cur.forwardLeanSeconds + (sample.isForwardLean ? 1 : 0),
+      }));
+
+      updateCurrentBucket((b) => ({
+        ...b,
+        activeSeconds: b.activeSeconds + 1,
+        sittingSeconds:
+          b.sittingSeconds + (sample.trackPosture && sample.postureState === 'sitting' ? 1 : 0),
+        standingSeconds:
+          b.standingSeconds + (sample.trackPosture && sample.postureState === 'standing' ? 1 : 0),
+        restlessnessSum: b.restlessnessSum + sample.restlessnessScore,
+        restlessnessSamples: b.restlessnessSamples + 1,
+        peakRestlessness: Math.max(b.peakRestlessness, sample.restlessnessScore),
+        forwardLeanSeconds: b.forwardLeanSeconds + (sample.isForwardLean ? 1 : 0),
+        shoulderTensionSum: b.shoulderTensionSum + sample.shoulderGuardPct,
+      }));
+    },
+    [updateCurrentBucket, updateTodaySummary]
+  );
+
+  // Silent face-touch detection (no alert, collated into DaySummary + 5-min bucket)
+  const handleFaceTouchDetected = useCallback(
+    (region: FaceTouchRegion) => {
+      updateTodaySummary((cur) => ({
+        ...cur,
+        faceTouches: {
+          ...cur.faceTouches,
+          [region]: (cur.faceTouches[region] || 0) + 1,
+        },
+      }));
+      updateCurrentBucket((b) => ({
+        ...b,
+        faceTouches: {
+          ...b.faceTouches,
+          [region]: (b.faceTouches[region] || 0) + 1,
+        },
+      }));
+    },
+    [updateCurrentBucket, updateTodaySummary]
+  );
+
+  // Silent cervical/shoulder comfort-adjustment detection (no alert!)
+  const handleReliefMoveDetected = useCallback(
+    (kind: ReliefMoveKind) => {
+      updateTodaySummary((cur) => ({
+        ...cur,
+        shoulderRolls: cur.shoulderRolls + (kind === 'shoulderRoll' ? 1 : 0),
+        neckTilts: cur.neckTilts + (kind === 'neckTilt' ? 1 : 0),
+        backShifts: cur.backShifts + (kind === 'backShift' ? 1 : 0),
+        neckRubs: cur.neckRubs + (kind === 'neckRub' ? 1 : 0),
+      }));
+      updateCurrentBucket((b) => ({
+        ...b,
+        reliefMoves: b.reliefMoves + 1,
+        shoulderRolls: b.shoulderRolls + (kind === 'shoulderRoll' ? 1 : 0),
+        neckTilts: b.neckTilts + (kind === 'neckTilt' ? 1 : 0),
+        backShifts: b.backShifts + (kind === 'backShift' ? 1 : 0),
+        neckRubs: b.neckRubs + (kind === 'neckRub' ? 1 : 0),
+      }));
+    },
+    [updateCurrentBucket, updateTodaySummary]
+  );
+
+  const handlePostureSwitched = useCallback(
+    (_next: PostureState, _source: 'auto' | 'manual') => {
+      updateTodaySummary((cur) => ({
+        ...cur,
+        postureSwitches: cur.postureSwitches + 1,
+      }));
+    },
+    [updateTodaySummary]
+  );
 
   const handleStage1AutoCaught = useCallback(() => {
     const id = createId();
@@ -124,6 +256,10 @@ export function App() {
       ...cur,
       urgesRedirected: cur.urgesRedirected + 1,
     }));
+    updateCurrentBucket((b) => ({
+      ...b,
+      browUrges: b.browUrges + 1,
+    }));
     appendEvent({
       id,
       timestamp: Date.now(),
@@ -131,7 +267,7 @@ export function App() {
       kind: 'redirect-stage1',
     });
     return id;
-  }, [appendEvent, updateTodaySummary]);
+  }, [appendEvent, updateCurrentBucket, updateTodaySummary]);
 
   const handleStage2Triggered = useCallback(() => {
     setPauseSheetState({ open: true, isPreview: false });
@@ -139,7 +275,12 @@ export function App() {
 
   const session = useStillSession({
     settings,
-    onAddCalmSecond: handleAddCalmSecond,
+    calibration,
+    onUpdateCalibration: updateCalibration,
+    onRhythmSecond: handleRhythmSecond,
+    onFaceTouchDetected: handleFaceTouchDetected,
+    onReliefMoveDetected: handleReliefMoveDetected,
+    onPostureSwitched: handlePostureSwitched,
     onStage1AutoCaught: handleStage1AutoCaught,
     onStage2Triggered: handleStage2Triggered,
     pauseSheetOpen: pauseSheetState.open,
@@ -150,6 +291,32 @@ export function App() {
   const todayKey = getLocalDateKey();
   const today = days[todayKey] ?? getEmptyDay(todayKey);
 
+  // Build Yesterday's (or most recent prior day's) Morning Summary Card starting the next day!
+  const morningStory = useMemo(() => {
+    if (dismissedSummaryDate === todayKey) return null;
+    const priorKeys = Object.keys(days)
+      .filter((k) => {
+        if (k >= todayKey) return false;
+        const d = days[k];
+        return d && (d.calmSeconds >= 10 * 60 || d.sittingSeconds + d.standingSeconds >= 10 * 60);
+      })
+      .sort((a, b) => (a < b ? 1 : -1));
+    if (priorKeys.length === 0) return null;
+    const targetKey = priorKeys[0];
+    const story = buildDailyStory(
+      targetKey,
+      days[targetKey],
+      buckets[targetKey] ?? [],
+      settings.restlessnessThreshold
+    );
+    return story.hasEnoughData ? story : null;
+  }, [buckets, days, dismissedSummaryDate, settings.restlessnessThreshold, todayKey]);
+
+  const handleDismissMorningStory = useCallback(() => {
+    setDismissedSummaryDate(todayKey);
+    saveDismissedSummaryDate(todayKey);
+  }, [todayKey]);
+
   const handleSelectCamera = useCallback(
     (deviceId: string) => {
       updateSettings({ selectedCameraId: deviceId });
@@ -158,6 +325,29 @@ export function App() {
       }
     },
     [session, updateSettings]
+  );
+
+  const handleCompleteCalmingReset = useCallback(
+    (techniqueId: CalmingTechniqueId) => {
+      session.markCalmingCompleted();
+      updateTodaySummary((cur) => ({
+        ...cur,
+        calmingResetsUsed: cur.calmingResetsUsed + 1,
+      }));
+      updateCurrentBucket((b) => ({
+        ...b,
+        calmingResets: b.calmingResets + 1,
+      }));
+      appendEvent({
+        id: createId(),
+        timestamp: Date.now(),
+        dateKey: getLocalDateKey(),
+        kind: 'calming-reset',
+        responseId: techniqueId,
+      });
+      session.showWhisper('Calming reset noted · take your time returning', undefined, 4000);
+    },
+    [appendEvent, session, updateCurrentBucket, updateTodaySummary]
   );
 
   const pip = usePictureInPicture(
@@ -180,6 +370,13 @@ export function App() {
       fps: session.diagnostics.fps,
       dwellSec: session.dwellSec,
       stage2DwellSec: settings.stage2DwellSec,
+      workContext: settings.workContext,
+      postureState: session.rhythm.postureState,
+      boutSeconds: session.rhythm.boutSeconds,
+      sitWindowMinutes: settings.sitWindowMinutes,
+      standWindowMinutes: settings.standWindowMinutes,
+      restlessnessScore: session.rhythm.restlessnessScore,
+      restlessnessLevel: session.rhythm.restlessnessLevel,
     },
     session.videoRef
   );
@@ -189,7 +386,6 @@ export function App() {
     setPipWindowRef(pip.pipWindow);
   }, [pip.pipActive, pip.pipWindow]);
 
-  // Ensure webkit-playsinline attribute is explicitly set on live video elements for iPadOS Safari
   useEffect(() => {
     const v = session.videoRef.current;
     if (v) {
@@ -203,26 +399,60 @@ export function App() {
     }
   }, [session.videoRef, pip.pipVideoRef]);
 
-  // Stage 1 inline false alarm cancel
+  const handleTagFalseAlarm = useCallback(
+    (reason: FalseAlarmReason, eventId?: string) => {
+      const labelMap: Record<FalseAlarmReason, string> = {
+        'eye-scratch': 'Eye scratch',
+        drinking: 'Drinking',
+        ear: 'Ear touch',
+        other: 'Other',
+      };
+      const outcomeMap = {
+        'eye-scratch': 'fp-eye-scratch',
+        drinking: 'fp-drinking',
+        ear: 'fp-ear',
+        other: 'fp-other',
+      } as const;
+      const tagLabel = labelMap[reason];
+      setEvents((prev) => {
+        const idx = eventId
+          ? prev.findIndex((e) => e.id === eventId)
+          : prev.findIndex((e) => e.kind === 'false-alarm');
+        if (idx < 0) return prev;
+        const next = [...prev];
+        next[idx] = { ...next[idx], tag: tagLabel };
+        saveEvents(next);
+        return next;
+      });
+      session.relabelPoseSample(eventId, outcomeMap[reason]);
+      session.logFalseAlarmTelemetry('quick-tag', reason);
+      session.showWhisper(`Tagged as ${tagLabel} · saved for future tuning`, undefined, 3200);
+    },
+    [session]
+  );
+
   const handleCancelStage1FalseAlarm = useCallback(() => {
-    session.cancelStage1FalseAlarm();
+    const evId = createId();
+    session.recordPoseSample('fp-unlabeled', evId);
+    session.logFalseAlarmTelemetry('stage1');
+    session.cancelStage1FalseAlarm(evId);
     recordFalseAlarmMoment();
     updateTodaySummary((cur) => ({
       ...cur,
       falseAlarms: cur.falseAlarms + 1,
     }));
     appendEvent({
-      id: createId(),
+      id: evId,
       timestamp: Date.now(),
       dateKey: getLocalDateKey(),
       kind: 'false-alarm',
     });
   }, [appendEvent, recordFalseAlarmMoment, session, updateTodaySummary]);
 
-  // Undo a Stage 1 auto-catch as a false alarm from the whisper bar
   const handleUndoAutoCatchAsFalseAlarm = useCallback(
     (eventId: string) => {
       const dateKey = getLocalDateKey();
+      const faId = createId();
       setEvents((prev) => {
         const next = prev.filter((e) => e.id !== eventId);
         saveEvents(next);
@@ -234,19 +464,20 @@ export function App() {
         falseAlarms: cur.falseAlarms + 1,
       }));
       appendEvent({
-        id: createId(),
+        id: faId,
         timestamp: Date.now(),
         dateKey,
         kind: 'false-alarm',
       });
       recordFalseAlarmMoment();
+      session.relabelPoseSample(eventId, 'fp-unlabeled');
+      session.logFalseAlarmTelemetry('undo-autocatch');
       session.dismissWhisper();
-      session.showWhisper('Undone · marked as false alarm', undefined, 3500);
+      session.showWhisper('Undone · false alarm noted', undefined, 6800, eventId);
     },
     [appendEvent, recordFalseAlarmMoment, session, updateTodaySummary]
   );
 
-  // Stage 2 PauseSheet handlers
   const handlePauseAutoCatch = useCallback(
     (responseId: string) => {
       const wasPreview = pauseSheetState.isPreview;
@@ -254,12 +485,18 @@ export function App() {
       session.resetDwellState();
       if (!wasPreview) {
         const dateKey = getLocalDateKey();
+        const evId = createId();
+        session.recordPoseSample('real-stage2', evId);
         updateTodaySummary((cur) => ({
           ...cur,
           urgesRedirected: cur.urgesRedirected + 1,
         }));
+        updateCurrentBucket((b) => ({
+          ...b,
+          browUrges: b.browUrges + 1,
+        }));
         appendEvent({
-          id: createId(),
+          id: evId,
           timestamp: Date.now(),
           dateKey,
           kind: 'redirect-stage2',
@@ -270,7 +507,7 @@ export function App() {
         session.showWhisper('Pause sheet preview complete', undefined, 3000);
       }
     },
-    [appendEvent, pauseSheetState.isPreview, session, updateTodaySummary]
+    [appendEvent, pauseSheetState.isPreview, session, updateCurrentBucket, updateTodaySummary]
   );
 
   const handlePauseGraceRecovery = useCallback(
@@ -280,12 +517,18 @@ export function App() {
       session.resetDwellState();
       if (!wasPreview) {
         const dateKey = getLocalDateKey();
+        const evId = createId();
+        session.recordPoseSample('real-grace', evId);
         updateTodaySummary((cur) => ({
           ...cur,
           graceRecoveries: cur.graceRecoveries + 1,
         }));
+        updateCurrentBucket((b) => ({
+          ...b,
+          browUrges: b.browUrges + 1,
+        }));
         appendEvent({
-          id: createId(),
+          id: evId,
           timestamp: Date.now(),
           dateKey,
           kind: 'grace',
@@ -296,7 +539,7 @@ export function App() {
         session.showWhisper('Grace recovery previewed (not logged)', undefined, 3000);
       }
     },
-    [appendEvent, pauseSheetState.isPreview, session, updateTodaySummary]
+    [appendEvent, pauseSheetState.isPreview, session, updateCurrentBucket, updateTodaySummary]
   );
 
   const handlePauseFalseAlarm = useCallback(() => {
@@ -305,25 +548,30 @@ export function App() {
     session.resetDwellState();
     if (!wasPreview) {
       const dateKey = getLocalDateKey();
+      const faId = createId();
+      session.recordPoseSample('fp-unlabeled', faId);
       updateTodaySummary((cur) => ({
         ...cur,
         falseAlarms: cur.falseAlarms + 1,
       }));
       appendEvent({
-        id: createId(),
+        id: faId,
         timestamp: Date.now(),
         dateKey,
         kind: 'false-alarm',
       });
       recordFalseAlarmMoment();
-      session.showWhisper('Dismissed as false alarm', undefined, 3500);
+      session.logFalseAlarmTelemetry('stage2');
+      session.showWhisper('False alarm noted', undefined, 6800, faId);
     }
   }, [appendEvent, pauseSheetState.isPreview, recordFalseAlarmMoment, session, updateTodaySummary]);
 
-  // Adaptive false-alarm learning 1-tap tuning actions
   const handleTuneAddDwell = useCallback(() => {
     const next1 = Math.min(2.5, Number((settings.stage1DwellSec + 0.2).toFixed(1)));
-    const next2 = Math.min(4.5, Math.max(Number((settings.stage2DwellSec + 0.2).toFixed(1)), Number((next1 + 0.6).toFixed(1))));
+    const next2 = Math.min(
+      4.5,
+      Math.max(Number((settings.stage2DwellSec + 0.2).toFixed(1)), Number((next1 + 0.6).toFixed(1)))
+    );
     updateSettings({ stage1DwellSec: next1, stage2DwellSec: next2 });
     setFalseAlarmTimestamps([]);
     session.showWhisper(`Dwell nudged to ${next1.toFixed(1)}s / ${next2.toFixed(1)}s`, undefined, 4000);
@@ -333,7 +581,7 @@ export function App() {
     const nextZone = Math.max(0.65, Number((settings.zoneScale - 0.1).toFixed(2)));
     updateSettings({ zoneScale: nextZone });
     setFalseAlarmTimestamps([]);
-    session.showWhisper(`Halo tightened to ${Math.round(nextZone * 100)}%`, undefined, 4000);
+    session.showWhisper(`Watched zone tightened to ${Math.round(nextZone * 100)}%`, undefined, 4000);
   }, [session, settings.zoneScale, updateSettings]);
 
   const handleTuneEnablePinch = useCallback(() => {
@@ -346,7 +594,6 @@ export function App() {
     setFalseAlarmTimestamps([]);
   }, []);
 
-  // Welcome Back check-in handlers
   const handleWelcomeCalm = useCallback(
     (addAwayMinutes: boolean) => {
       const mins = session.welcomeBack?.awayMinutes ?? 5;
@@ -369,39 +616,6 @@ export function App() {
     [appendEvent, session, updateTodaySummary]
   );
 
-  const handleWelcomeRedirect = useCallback(() => {
-    updateTodaySummary((cur) => ({
-      ...cur,
-      urgesRedirected: cur.urgesRedirected + 1,
-    }));
-    appendEvent({
-      id: createId(),
-      timestamp: Date.now(),
-      dateKey: getLocalDateKey(),
-      kind: 'redirect-stage1',
-      note: 'Redirected while away',
-    });
-    session.dismissWelcomeBack();
-    session.showWhisper('Welcome back · redirect logged', undefined, 4000);
-  }, [appendEvent, session, updateTodaySummary]);
-
-  const handleWelcomeGrace = useCallback(() => {
-    updateTodaySummary((cur) => ({
-      ...cur,
-      graceRecoveries: cur.graceRecoveries + 1,
-    }));
-    appendEvent({
-      id: createId(),
-      timestamp: Date.now(),
-      dateKey: getLocalDateKey(),
-      kind: 'grace',
-      tag: 'After a walk',
-    });
-    session.dismissWelcomeBack();
-    session.showWhisper('Welcome back · reset with grace', undefined, 4000);
-  }, [appendEvent, session, updateTodaySummary]);
-
-  // Notes handlers
   const handleAddNote = useCallback((text: string, tags: string[]) => {
     const entry: NoteEntry = {
       id: createId(),
@@ -430,6 +644,7 @@ export function App() {
       exportedAt: new Date().toISOString(),
       settings,
       days,
+      buckets,
       events,
       notes,
     };
@@ -439,10 +654,42 @@ export function App() {
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = `still-local-export-${getLocalDateKey()}.json`;
+    a.download = `still-backup-${getLocalDateKey()}.json`;
     a.click();
     URL.revokeObjectURL(url);
-  }, [days, events, notes, settings]);
+  }, [buckets, days, events, notes, settings]);
+
+  const applyIncomingBackup = useCallback(
+    (payload: StillBackupPayload) => {
+      const merged = mergeBackupPayload({ days, events, notes, buckets }, payload);
+      setDays(merged.days);
+      setEvents(merged.events);
+      setNotes(merged.notes);
+      setBuckets(merged.buckets);
+      saveDays(merged.days);
+      saveEvents(merged.events);
+      saveNotes(merged.notes);
+      saveBuckets(merged.buckets);
+
+      if (payload.settings) {
+        const nextSettings = mergeLegacySettings(settings, payload.settings);
+        setSettings(nextSettings);
+        saveSettings(nextSettings);
+      }
+      if (payload.theme === 'light' || payload.theme === 'dark') {
+        setTheme(payload.theme);
+      }
+
+      session.showWhisper(
+        merged.addedDays > 0
+          ? `Imported & merged ${merged.addedDays} new ${merged.addedDays === 1 ? 'day' : 'days'} (plus settings)`
+          : 'Backup & settings merged with your local history',
+        undefined,
+        4500
+      );
+    },
+    [buckets, days, events, notes, session, settings]
+  );
 
   const handleImportFile = useCallback(
     (file: File) => {
@@ -450,34 +697,23 @@ export function App() {
       reader.onload = () => {
         try {
           const parsed = JSON.parse(String(reader.result)) as StillBackupPayload;
-          const merged = mergeBackupPayload({ days, events, notes }, parsed);
-          setDays(merged.days);
-          setEvents(merged.events);
-          setNotes(merged.notes);
-          saveDays(merged.days);
-          saveEvents(merged.events);
-          saveNotes(merged.notes);
-          session.showWhisper(
-            merged.addedDays > 0
-              ? `Imported & merged ${merged.addedDays} new ${merged.addedDays === 1 ? 'day' : 'days'} of history`
-              : 'Backup merged with your local history',
-            undefined,
-            4500
-          );
+          applyIncomingBackup(parsed);
         } catch {
           session.showWhisper('Could not read that JSON backup file', undefined, 4500);
         }
       };
       reader.readAsText(file);
     },
-    [days, events, notes, session]
+    [applyIncomingBackup, session]
   );
 
   const handleClearData = useCallback(() => {
     clearAllLocalData();
     setDays({});
+    setBuckets({});
     setEvents([]);
     setNotes([]);
+    setDismissedSummaryDate('');
     setFalseAlarmTimestamps([]);
     session.showWhisper('Local history cleared', undefined, 3500);
   }, [session]);
@@ -487,19 +723,57 @@ export function App() {
     [days]
   );
 
+  const handleOpenCameraSetup = useCallback(() => {
+    setSettingsSection('camera');
+    setActiveTab('settings');
+  }, []);
+
+  const handleToggleDesktopBanner = useCallback(async () => {
+    if (settings.desktopVisualBanner) {
+      updateSettings({ desktopVisualBanner: false });
+      return;
+    }
+    const perm = await requestDesktopBannerPermission();
+    if (perm === 'granted') {
+      updateSettings({ desktopVisualBanner: true });
+      session.showWhisper('Silent visual desktop banners enabled · works even when muted', undefined, 4200);
+    } else if (perm === 'denied') {
+      updateSettings({ desktopVisualBanner: false });
+      session.showWhisper(
+        'Allow Notifications for chaverick.github.io in Chrome site settings to show visual banners',
+        undefined,
+        5200
+      );
+    } else {
+      updateSettings({ desktopVisualBanner: false });
+      session.showWhisper('Desktop banners are not supported in this browser', undefined, 3800);
+    }
+  }, [session, settings.desktopVisualBanner, updateSettings]);
+
+  // Glowing amber tab favicon & title beacon (works even when Mac audio is muted!)
+  useEffect(() => {
+    const isAlert = pauseSheetState.open || session.edgeGlowActive;
+    const stage = pauseSheetState.open ? 'stage2' : 'stage1';
+    setTabAlertVisual(isAlert, stage, pipWindowRef);
+    return () => {
+      if (isAlert) setTabAlertVisual(false, 'stage1', pipWindowRef);
+    };
+  }, [pauseSheetState.open, session.edgeGlowActive, pipWindowRef]);
+
   const glowIntensity = pauseSheetState.open
     ? 'prominent'
     : session.edgeGlowActive
       ? 'gentle'
       : 'none';
 
+  const glowProgress = pauseSheetState.open
+    ? 1
+    : Math.min(1, session.dwellSec / Math.max(0.5, settings.stage2DwellSec));
+
   return (
     <div className="app-shell">
-      {/* Warm peripheral glowing light (gentle on Stage 1, prominent pulsing beacon on Stage 2) */}
-      <EdgeGlow intensity={glowIntensity} />
+      <EdgeGlow intensity={glowIntensity} progress={glowProgress} />
 
-      {/* CRITICAL iPadOS Safari Fix: keep <video autoplay playsinline muted> visibly rendered
-          at 2x2px opacity 0.001 (never hidden / display:none) across all views */}
       <video
         ref={session.videoRef}
         className="safari-live-video"
@@ -508,8 +782,15 @@ export function App() {
         muted
         aria-hidden="true"
       />
+      <video
+        ref={session.secondaryVideoRef}
+        className="safari-live-video"
+        autoPlay
+        playsInline
+        muted
+        aria-hidden="true"
+      />
 
-      {/* Offscreen canvas + minimally visible video element powering Canvas Video PiP on Safari/iPadOS */}
       <canvas
         ref={pip.canvasRef}
         width={480}
@@ -526,7 +807,6 @@ export function App() {
         aria-hidden="true"
       />
 
-      {/* Interactive Document Picture-in-Picture portal (Chrome / Edge desktop) */}
       {pip.pipContainer &&
         createPortal(
           <PipWindowContent
@@ -547,21 +827,38 @@ export function App() {
             dwellSec={session.dwellSec}
             stage2DwellSec={settings.stage2DwellSec}
             pinnedResponses={settings.pinnedResponses}
+            workContext={settings.workContext}
+            sitStandGuidanceEnabled={settings.sitStandGuidanceEnabled}
+            postureState={session.rhythm.postureState}
+            boutSeconds={session.rhythm.boutSeconds}
+            sitWindowMinutes={settings.sitWindowMinutes}
+            standWindowMinutes={settings.standWindowMinutes}
+            restlessnessLevel={session.rhythm.restlessnessLevel}
+            isSpeaking={session.rhythm.isSpeaking}
+            inMeetingMode={session.inMeetingMode}
+            pendingPosturePrompt={session.rhythm.pendingPosturePrompt}
+            cameraAngleWarning={session.cameraAngleWarning}
+            onAcknowledgeCameraAngle={session.acknowledgeCameraAngle}
+            onTogglePosture={session.setPostureManual}
+            onConfirmPosturePrompt={session.confirmPosturePrompt}
+            onToggleMeetingMode={session.toggleMeetingMode}
+            onClearSpeaking={session.clearSpeaking}
+            onCompleteCalmingReset={handleCompleteCalmingReset}
             onStart={() => {
               pip.primeCanvasVideo();
               void session.startSession();
             }}
             onStop={session.stopSession}
-            onTestCue={session.triggerTestCue}
             onAutoCatch={handlePauseAutoCatch}
             onGraceRecovery={() => handlePauseGraceRecovery()}
             onFalseAlarm={handlePauseFalseAlarm}
+            onTagFalseAlarm={(reason) => handleTagFalseAlarm(reason)}
             onClosePiP={() => void pip.closePiP()}
           />,
           pip.pipContainer
         )}
 
-      {/* Minimal Claude-inspired Header */}
+      {/* Minimal Warm Paper Header (4 calm top-level tabs) */}
       <header className="top-header">
         <div className="top-header-inner">
           <div className="brand-group">
@@ -585,30 +882,21 @@ export function App() {
             </button>
             <button
               type="button"
-              id="nav-progress"
-              className={`nav-tab ${activeTab === 'progress' ? 'nav-tab--active' : ''}`}
-              aria-current={activeTab === 'progress' ? 'page' : undefined}
-              onClick={() => setActiveTab('progress')}
+              id="nav-patterns"
+              className={`nav-tab ${activeTab === 'patterns' ? 'nav-tab--active' : ''}`}
+              aria-current={activeTab === 'patterns' ? 'page' : undefined}
+              onClick={() => setActiveTab('patterns')}
             >
-              Progress
+              Patterns
             </button>
             <button
               type="button"
-              id="nav-what-works"
-              className={`nav-tab ${activeTab === 'what-works' ? 'nav-tab--active' : ''}`}
-              aria-current={activeTab === 'what-works' ? 'page' : undefined}
-              onClick={() => setActiveTab('what-works')}
+              id="nav-calm"
+              className={`nav-tab ${activeTab === 'calm' ? 'nav-tab--active' : ''}`}
+              aria-current={activeTab === 'calm' ? 'page' : undefined}
+              onClick={() => setActiveTab('calm')}
             >
-              What works
-            </button>
-            <button
-              type="button"
-              id="nav-notes"
-              className={`nav-tab ${activeTab === 'notes' ? 'nav-tab--active' : ''}`}
-              aria-current={activeTab === 'notes' ? 'page' : undefined}
-              onClick={() => setActiveTab('notes')}
-            >
-              Notes
+              Calm
             </button>
             <button
               type="button"
@@ -643,20 +931,43 @@ export function App() {
             today={today}
             totalCalmSeconds={totalCalmSeconds}
             settings={settings}
+            rhythm={session.rhythm}
+            inMeetingMode={session.inMeetingMode}
+            cameraOn={session.cameraOn}
             availableCameras={session.availableCameras}
+            cameraAngleWarning={session.cameraAngleWarning}
+            morningStory={morningStory}
+            showIntro={!introDismissed}
+            todayNotesCount={notes.filter((n) => n.dateKey === todayKey).length}
+            onDismissIntro={() => {
+              setIntroDismissedState(true);
+              setIntroDismissed(true);
+            }}
+            onAddQuickNote={(text, tags) => {
+              handleAddNote(text, tags);
+              session.showWhisper('Note saved to Today & Patterns', undefined, 3200);
+            }}
+            onDismissMorningStory={handleDismissMorningStory}
+            onOpenPatterns={() => setActiveTab('patterns')}
+            onOpenCalmTools={() => setActiveTab('calm')}
+            onOpenCameraSetup={handleOpenCameraSetup}
             onUpdateSettings={updateSettings}
-            onSelectCamera={handleSelectCamera}
+            onToggleCamera={() => {
+              pip.primeCanvasVideo();
+              session.toggleCamera();
+            }}
+            onToggleMeetingMode={session.toggleMeetingMode}
+            onClearSpeaking={session.clearSpeaking}
+            onSetPostureManual={session.setPostureManual}
+            onConfirmPosturePrompt={session.confirmPosturePrompt}
+            onAcknowledgeCameraAngle={session.acknowledgeCameraAngle}
+            onSnoozeCalming={session.snoozeCalmingSuggestion}
+            onCompleteCalmingReset={handleCompleteCalmingReset}
             onStart={() => {
               pip.primeCanvasVideo();
               void session.startSession();
             }}
             onStop={session.stopSession}
-            onTestStage1={session.triggerTestCue}
-            onTestStage2={() => {
-              unlockAudio();
-              setPauseSheetState({ open: true, isPreview: true });
-            }}
-            onOpenSettings={() => setActiveTab('settings')}
             pipSupported={pip.isSupported}
             autoPipSupported={pip.autoPipSupported}
             autoPipPermission={pip.autoPipPermission}
@@ -673,57 +984,63 @@ export function App() {
             onDismissFalseAlarmNudge={handleDismissFalseAlarmNudge}
             stage1AutoCatch={session.stage1AutoCatch}
             onCancelStage1FalseAlarm={handleCancelStage1FalseAlarm}
-            welcomeBack={session.welcomeBack}
-            onWelcomeCalm={handleWelcomeCalm}
-            onWelcomeRedirect={handleWelcomeRedirect}
-            onWelcomeGrace={handleWelcomeGrace}
-            onWelcomeDismiss={session.dismissWelcomeBack}
-            calibrationOpen={calibrationOpen}
-            onToggleCalibration={() => setCalibrationOpen((o) => !o)}
-            videoRef={session.videoRef}
             frameGeometry={session.frameGeometry}
-            dwellSec={session.dwellSec}
             diagnostics={session.diagnostics}
           />
         )}
 
-        {activeTab === 'progress' && (
-          <ProgressView
+        {activeTab === 'patterns' && (
+          <PatternsView
             days={days}
+            buckets={buckets}
             events={events}
             notes={notes}
-            onExportData={handleExportData}
-            onImportFile={handleImportFile}
+            restlessnessThreshold={settings.restlessnessThreshold}
+            onAddNote={handleAddNote}
+            onDeleteNote={handleDeleteNote}
+            onCopiedDigest={() =>
+              session.showWhisper('Plain-English daily summary copied', undefined, 3200)
+            }
           />
         )}
 
-        {activeTab === 'what-works' && (
+        {activeTab === 'calm' && (
           <WhatWorksView
             settings={settings}
             onUpdateSettings={updateSettings}
-          />
-        )}
-
-        {activeTab === 'notes' && (
-          <NotesView
-            notes={notes}
-            events={events}
-            onAddNote={handleAddNote}
-            onDeleteNote={handleDeleteNote}
-            onExportData={handleExportData}
-            onClearData={handleClearData}
+            onLogCalmingReset={handleCompleteCalmingReset}
           />
         )}
 
         {activeTab === 'settings' && (
           <SettingsView
+            activeSection={settingsSection}
+            onChangeSection={setSettingsSection}
             settings={settings}
+            calibration={calibration}
             theme={theme}
             autoPipSupported={pip.autoPipSupported}
             autoPipPermission={pip.autoPipPermission}
             availableCameras={session.availableCameras}
+            sessionRunning={session.status === 'running'}
+            videoRef={session.videoRef}
+            frameGeometry={session.frameGeometry}
+            dwellSec={session.dwellSec}
+            diagnostics={session.diagnostics}
+            introDismissed={introDismissed}
+            onShowIntro={() => {
+              setIntroDismissedState(false);
+              setIntroDismissed(false);
+              setActiveTab('today');
+            }}
+            onExportData={handleExportData}
+            onImportFile={handleImportFile}
+            onClearData={handleClearData}
             onUpdateSettings={updateSettings}
             onSelectCamera={handleSelectCamera}
+            onCaptureNeutralPosture={session.captureNeutralPosture}
+            onCapturePostureReference={session.capturePostureReference}
+            onToggleDesktopBanner={() => void handleToggleDesktopBanner()}
             onToggleTheme={() => setTheme((t) => (t === 'light' ? 'dark' : 'light'))}
             onTestStage1={session.triggerTestCue}
             onTestStage2={() => {
@@ -734,8 +1051,7 @@ export function App() {
         )}
       </main>
 
-      {/* Quiet bottom whisper toast */}
-      {session.whisper && (
+      {session.whisper ? (
         <div className="whisper-toast" role="status" aria-live="polite">
           <span>{session.whisper.message}</span>
           {session.whisper.undoEventId && (
@@ -749,10 +1065,70 @@ export function App() {
               False alarm
             </button>
           )}
+          {session.whisper.falseAlarmEventId && (
+            <span className="whisper-tag-group">
+              <button
+                type="button"
+                className="whisper-tag-btn"
+                onClick={() =>
+                  handleTagFalseAlarm('eye-scratch', session.whisper!.falseAlarmEventId)
+                }
+              >
+                Eye scratch
+              </button>
+              <button
+                type="button"
+                className="whisper-tag-btn"
+                onClick={() =>
+                  handleTagFalseAlarm('drinking', session.whisper!.falseAlarmEventId)
+                }
+              >
+                Drink
+              </button>
+              <button
+                type="button"
+                className="whisper-tag-btn"
+                onClick={() =>
+                  handleTagFalseAlarm('ear', session.whisper!.falseAlarmEventId)
+                }
+              >
+                Ear
+              </button>
+              <button
+                type="button"
+                className="whisper-tag-btn"
+                onClick={() =>
+                  handleTagFalseAlarm('other', session.whisper!.falseAlarmEventId)
+                }
+              >
+                Other
+              </button>
+            </span>
+          )}
         </div>
-      )}
+      ) : session.welcomeBack ? (
+        <div className="whisper-toast" role="status" aria-live="polite">
+          <span>
+            Welcome back · {session.welcomeBack.awayMinutes}m away
+          </span>
+          <button
+            type="button"
+            className="whisper-undo"
+            onClick={() => handleWelcomeCalm(true)}
+          >
+            +{session.welcomeBack.awayMinutes}m calm
+          </button>
+          <button
+            type="button"
+            className="whisper-dismiss"
+            aria-label="Dismiss welcome back notice"
+            onClick={session.dismissWelcomeBack}
+          >
+            ✕
+          </button>
+        </div>
+      ) : null}
 
-      {/* Stage 2 Calm 60-Second Competing-Response Pause Sheet */}
       <PauseSheet
         open={pauseSheetState.open}
         isPreview={pauseSheetState.isPreview}

@@ -2,39 +2,53 @@ import {
   FaceLandmarker,
   FilesetResolver,
   HandLandmarker,
+  PoseLandmarker,
   type NormalizedLandmark,
 } from '@mediapipe/tasks-vision';
 import type {
   DelegateMode,
   DetectionZoneId,
+  FaceTouchRegion,
   FrameGeometry,
   Point2D,
+  UpperBodySnapshot,
   ZoneGeometry,
 } from '../types';
+import { computeLightingResistantEdgeHash } from './dualCameraPosture';
 
 const OCCLUSION_CACHE_MS = 1500;
-// When a hand is actively visible in frame (e.g. side-angle iPad where the raising hand blocks the face),
-// hold the cached eyebrow zone up to 5s so Stage 2 (2.6s) still fires cleanly!
 const OCCLUSION_CACHE_WITH_HAND_MS = 5000;
-const BASE_HALO_RATIO = 0.25; // fraction of yaw-invariant face scale at zoneScale = 1.0
-const PINCH_RATIO_THRESHOLD = 0.62; // thumb-to-index/middle distance relative to palm size
+const BASE_HALO_RATIO = 0.25;
+const PINCH_RATIO_THRESHOLD = 0.62;
 
-// Standard MediaPipe 468-point Face Mesh landmark indices
+// MediaPipe 468-point Face Mesh landmark indices
 const FACE_OVAL_IDX = [
   10, 338, 297, 332, 284, 251, 389, 356, 454, 323, 361, 288, 397, 365, 379,
   378, 400, 377, 152, 148, 176, 149, 150, 136, 172, 58, 132, 93, 234, 127, 162,
   21, 54, 103, 67, 109,
 ];
 
-// Subject's right brow (image left) & subject's left brow (image right)
 const RIGHT_BROW_IDX = [70, 63, 105, 66, 107, 55, 65, 52, 53, 46];
 const LEFT_BROW_IDX = [300, 293, 334, 296, 336, 285, 295, 282, 283, 276];
 const RIGHT_EYE_IDX = [33, 160, 158, 133, 153, 144];
 const LEFT_EYE_IDX = [362, 385, 387, 263, 373, 380];
-// Upper forehead perimeter arc used to project the hairline/scalp zone
 const FOREHEAD_ARC_IDX = [21, 54, 103, 67, 109, 10, 338, 297, 332, 284, 251];
 
-// Outer eye corners + vertical forehead-to-chin anchors (vertical height is invariant to side-angle yaw!)
+// Silent passive face-touch region anchors (completely separate from active Still brow alerts)
+const CHIN_JAW_IDX = [152, 148, 176, 149, 377, 400, 378, 199, 175];
+const CHEEK_LEFT_IDX = [425, 280, 352, 411, 346];
+const CHEEK_RIGHT_IDX = [205, 50, 123, 187, 117];
+const NOSE_MOUTH_IDX = [1, 4, 13, 14, 61, 291, 0, 17];
+const FOREHEAD_CENTER_IDX = [10, 151, 9, 108, 337];
+
+// Ear-side lateral boundaries (tragus & temple) to separate ear touches from outer eyebrow
+const RIGHT_EAR_EDGE_IDX = [234, 127, 93]; // image-left ear edge (subject's right)
+const LEFT_EAR_EDGE_IDX = [454, 356, 323]; // image-right ear edge (subject's left)
+const RIGHT_OUTER_BROW = 70;
+const LEFT_OUTER_BROW = 300;
+const UPPER_LIP = 13;
+const LOWER_LIP = 14;
+
 const OUTER_EYE_LEFT_IMG = 33;
 const OUTER_EYE_RIGHT_IMG = 263;
 const RIGHT_EYE_TOP = 159;
@@ -46,20 +60,9 @@ const CHIN_BOTTOM = 152;
 const NOSE_BRIDGE = 6;
 const NOSE_TIP = 1;
 
-// Lateral ear-edge boundaries & outer brow corners for Ear-Touch vs. Eyebrow separation
-const RIGHT_EAR_EDGE_IDX = [234, 127, 93]; // image-left ear / tragus boundary
-const LEFT_EAR_EDGE_IDX = [454, 356, 323]; // image-right ear / tragus boundary
-const RIGHT_OUTER_BROW = 70; // image-left outer brow tail
-const LEFT_OUTER_BROW = 300; // image-right outer brow tail
-const UPPER_LIP = 13;
-const LOWER_LIP = 14;
-
-// Thumb, index, middle, ring tips + upper/mid finger joints for side-angle & curled-finger robustness
-const TRACKED_HAND_INDICES = [4, 8, 12, 16, 7, 6, 3, 11];
-// Primary plucking fingertips get full halo recall; secondary joints require tighter core contact
 const PRIMARY_TIP_INDICES = new Set([4, 8, 12]);
-// Lower hand/ring/pinky landmarks used to detect holding a glass/cup at mouth level
-const DRINKING_LOWER_HAND_INDICES = [0, 9, 13, 16, 17, 20];
+const TRACKED_HAND_INDICES = [4, 8, 12, 16, 7, 6, 3, 11];
+const DRINKING_LOWER_HAND_INDICES = [0, 9, 12, 16, 20];
 
 interface CachedFace {
   timestamp: number;
@@ -69,6 +72,11 @@ interface CachedFace {
   leftEye: Point2D[];
   rightEye: Point2D[];
   hairline: Point2D[];
+  chinPoly: Point2D[];
+  leftCheekPoly: Point2D[];
+  rightCheekPoly: Point2D[];
+  noseMouthPoly: Point2D[];
+  foreheadPoly: Point2D[];
   rightEarEdge: Point2D[];
   leftEarEdge: Point2D[];
   rightOuterBrow: Point2D;
@@ -78,10 +86,24 @@ interface CachedFace {
   leftEyeCenterY: number;
   leftEyeBottomY: number;
   mouthCenter: Point2D;
-  eyeSpan: number; // yaw-invariant face scale
+  chinPoint: Point2D;
+  headCenter: Point2D;
+  headRollDeg: number;
+  faceHeight: number;
+  eyeSpan: number;
   sideAngle: boolean;
+  yawSymmetry: number;
   topDownStrength: number; // 0 (eye-level) .. 1 (steep high-mounted camera looking down)
   topDownAngle: boolean;
+}
+
+interface CachedPose {
+  timestamp: number;
+  leftShoulder: Point2D | null;
+  rightShoulder: Point2D | null;
+  shoulderSpan: number | null;
+  shoulderMidY: number | null;
+  shoulderTilt: number | null;
 }
 
 export interface DetectOptions {
@@ -150,10 +172,6 @@ function computeTopDownStrength(
   return clamp01(Math.max(zScore * 0.68 + geoScore * 0.32, geoScore * 0.72 + aspectComp * 0.28));
 }
 
-/**
- * Minimum isotropic distance from point p to an open or closed polyline, with optional downward
- * compression (belowScale < 1.0) so brow zones keep full recall above while hugging closely below.
- */
 function distPointToPolylineIso(
   p: Point2D,
   poly: Point2D[],
@@ -226,9 +244,7 @@ function analyzeHandMetrics(
   const handSize = Math.max(palmLen, knuckleSpan * 1.15);
 
   const thumbIndex = distIso(thumbTip, indexTip, aspect) / palmLen;
-  const thumbMiddle = middleTip
-    ? distIso(thumbTip, middleTip, aspect) / palmLen
-    : Infinity;
+  const thumbMiddle = middleTip ? distIso(thumbTip, middleTip, aspect) / palmLen : Infinity;
   const pinchRatio = Math.min(thumbIndex, thumbMiddle);
 
   return {
@@ -238,15 +254,49 @@ function analyzeHandMetrics(
   };
 }
 
-function extractSipScore(
+function extractBlendshapeSignals(
   categories: Array<{ categoryName: string; score: number }> | undefined
-): number {
-  if (!categories || categories.length === 0) return 0;
+): { facialTension: number; mouthSipScore: number; jawOpenScore: number; smileScore: number } {
+  if (!categories || categories.length === 0) {
+    return { facialTension: 0, mouthSipScore: 0, jawOpenScore: 0, smileScore: 0 };
+  }
+  let browDownL = 0;
+  let browDownR = 0;
+  let squintL = 0;
+  let squintR = 0;
+  let mouthPressL = 0;
+  let mouthPressR = 0;
+  let mouthSmileL = 0;
+  let mouthSmileR = 0;
   let mouthPucker = 0;
   let mouthFunnel = 0;
   let jawOpen = 0;
   for (const c of categories) {
     switch (c.categoryName) {
+      case 'browDownLeft':
+        browDownL = c.score;
+        break;
+      case 'browDownRight':
+        browDownR = c.score;
+        break;
+      case 'eyeSquintLeft':
+        squintL = c.score;
+        break;
+      case 'eyeSquintRight':
+        squintR = c.score;
+        break;
+      case 'mouthPressLeft':
+        mouthPressL = c.score;
+        break;
+      case 'mouthPressRight':
+        mouthPressR = c.score;
+        break;
+      case 'mouthSmileLeft':
+        mouthSmileL = c.score;
+        break;
+      case 'mouthSmileRight':
+        mouthSmileR = c.score;
+        break;
       case 'mouthPucker':
         mouthPucker = c.score;
         break;
@@ -258,15 +308,32 @@ function extractSipScore(
         break;
     }
   }
-  return Math.max(mouthPucker, mouthFunnel, jawOpen * 0.85);
+  const brow = (browDownL + browDownR) * 0.5;
+  const squint = (squintL + squintR) * 0.5;
+  const jawPress = (mouthPressL + mouthPressR) * 0.5;
+  const smileScore = (mouthSmileL + mouthSmileR) * 0.5;
+  // Smiling naturally crinkles the eyes (cheek raise) — discount squint when smiling!
+  const effectiveSquint = smileScore > 0.22 ? squint * Math.max(0, 1 - smileScore * 1.6) : squint;
+  return {
+    facialTension: Math.min(1, brow * 0.55 + effectiveSquint * 0.28 + jawPress * 0.17),
+    mouthSipScore: Math.max(mouthPucker, mouthFunnel, jawOpen * 0.85),
+    jawOpenScore: Math.max(jawOpen, mouthFunnel * 0.55),
+    smileScore,
+  };
 }
 
 export class LocalVisionEngine {
   private faceLandmarker: FaceLandmarker | null = null;
   private handLandmarker: HandLandmarker | null = null;
+  private poseLandmarker: PoseLandmarker | null = null;
   private delegate: DelegateMode = null;
   private cachedFace: CachedFace | null = null;
+  private cachedPose: CachedPose | null = null;
   private lastVideoTs = 0;
+  private frameCounter = 0;
+  private lastBgSampleMs = 0;
+  private lastBgHash: number[] | null = null;
+  private bgCanvas: HTMLCanvasElement | null = null;
   private lastSipMouthMs = 0;
   private lastDrinkingMs = 0;
   private consecutiveGpuErrors = 0;
@@ -278,6 +345,10 @@ export class LocalVisionEngine {
 
   get isReady(): boolean {
     return this.faceLandmarker !== null && this.handLandmarker !== null;
+  }
+
+  get hasPoseModel(): boolean {
+    return this.poseLandmarker !== null;
   }
 
   async init(): Promise<DelegateMode> {
@@ -302,12 +373,11 @@ export class LocalVisionEngine {
     const wasmRoot = resolveLocalUrl('wasm').replace(/\/$/, '');
     const faceModelUrl = resolveLocalUrl('models/face_landmarker.task');
     const handModelUrl = resolveLocalUrl('models/hand_landmarker.task');
+    const poseModelUrl = resolveLocalUrl('models/pose_landmarker_lite.task');
 
     const vision = await FilesetResolver.forVisionTasks(wasmRoot);
 
     const tryDelegate = async (delegate: 'GPU' | 'CPU'): Promise<void> => {
-      // Slightly more permissive thresholds (0.30 face / 0.25 hand) so 3/4 side-angle setups
-      // (like an iPad placed to the right of your laptop) stay locked reliably.
       const face = await FaceLandmarker.createFromOptions(vision, {
         baseOptions: {
           modelAssetPath: faceModelUrl,
@@ -335,8 +405,41 @@ export class LocalVisionEngine {
           minTrackingConfidence: 0.25,
         });
 
+        // PoseLandmarker Lite is optional-graceful: if GPU fails for pose alone, fall back to CPU pose
+        let pose: PoseLandmarker | null = null;
+        try {
+          pose = await PoseLandmarker.createFromOptions(vision, {
+            baseOptions: {
+              modelAssetPath: poseModelUrl,
+              delegate,
+            },
+            runningMode: 'VIDEO',
+            numPoses: 1,
+            minPoseDetectionConfidence: 0.35,
+            minPosePresenceConfidence: 0.35,
+            minTrackingConfidence: 0.35,
+          });
+        } catch {
+          try {
+            pose = await PoseLandmarker.createFromOptions(vision, {
+              baseOptions: {
+                modelAssetPath: poseModelUrl,
+                delegate: 'CPU',
+              },
+              runningMode: 'VIDEO',
+              numPoses: 1,
+              minPoseDetectionConfidence: 0.35,
+              minPosePresenceConfidence: 0.35,
+              minTrackingConfidence: 0.35,
+            });
+          } catch {
+            pose = null;
+          }
+        }
+
         this.faceLandmarker = face;
         this.handLandmarker = hand;
+        this.poseLandmarker = pose;
         this.delegate = delegate;
         this.consecutiveGpuErrors = 0;
       } catch (err) {
@@ -358,8 +461,27 @@ export class LocalVisionEngine {
   }
 
   /**
-   * Run one 4-FPS inference step on the live <video> element.
+   * Samples a lighting-resistant 16x12 background-horizon gradient fingerprint every ~1.5s
+   * so Sit vs. Stand detection works cleanly even when a webcam rises with a standing desk.
    */
+  private sampleBackgroundHash(video: HTMLVideoElement, nowMs: number): number[] | null {
+    if (nowMs - this.lastBgSampleMs < 1500 && this.lastBgHash) {
+      return this.lastBgHash;
+    }
+    this.lastBgSampleMs = nowMs;
+
+    if (!this.bgCanvas) {
+      this.bgCanvas = document.createElement('canvas');
+      this.bgCanvas.width = 16;
+      this.bgCanvas.height = 12;
+    }
+    const sample = computeLightingResistantEdgeHash(video, this.bgCanvas);
+    if (sample) {
+      this.lastBgHash = sample.edgeHash;
+    }
+    return this.lastBgHash;
+  }
+
   detectFrame(
     video: HTMLVideoElement,
     options: DetectOptions,
@@ -370,9 +492,9 @@ export class LocalVisionEngine {
       return null;
     }
 
-    // MediaPipe VIDEO mode requires strictly monotonically increasing integer timestamps
     const ts = Math.max(Math.round(nowMs), this.lastVideoTs + 1);
     this.lastVideoTs = ts;
+    this.frameCounter += 1;
 
     const aspect = video.videoWidth / video.videoHeight;
 
@@ -392,12 +514,61 @@ export class LocalVisionEngine {
       return null;
     }
 
+    // Stagger PoseLandmarker Lite at ~2 FPS (every 2nd frame) for cool battery & low CPU
+    if (this.poseLandmarker && this.frameCounter % 2 === 1) {
+      try {
+        const poseRes = this.poseLandmarker.detectForVideo(video, ts);
+        const poseLms = poseRes.landmarks?.[0];
+        if (poseLms && poseLms.length > 12) {
+          const lS = poseLms[11];
+          const rS = poseLms[12];
+          const lVis = (lS.visibility ?? 1) > 0.35;
+          const rVis = (rS.visibility ?? 1) > 0.35;
+          if (lVis && rVis) {
+            const leftShoulder = { x: lS.x, y: lS.y };
+            const rightShoulder = { x: rS.x, y: rS.y };
+            const shoulderSpan = Math.max(0.05, distIso(leftShoulder, rightShoulder, aspect));
+            const shoulderMidY = (leftShoulder.y + rightShoulder.y) * 0.5;
+            const shoulderTilt = (leftShoulder.y - rightShoulder.y) / shoulderSpan;
+            this.cachedPose = {
+              timestamp: nowMs,
+              leftShoulder,
+              rightShoulder,
+              shoulderSpan,
+              shoulderMidY,
+              shoulderTilt,
+            };
+          }
+        }
+      } catch {
+        // Pose errors never interrupt core Still face+hand awareness
+      }
+    }
+
+    const activePose =
+      this.cachedPose && nowMs - this.cachedPose.timestamp <= 3000 ? this.cachedPose : null;
+
     const hands = handResult.landmarks ?? [];
     const faceLandmarks = faceResult.faceLandmarks?.[0];
-    const mouthSipScore = extractSipScore(faceResult.faceBlendshapes?.[0]?.categories);
+    const { facialTension, mouthSipScore, jawOpenScore, smileScore } = extractBlendshapeSignals(
+      faceResult.faceBlendshapes?.[0]?.categories
+    );
     if (mouthSipScore >= 0.2) {
       this.lastSipMouthMs = nowMs;
     }
+
+    let lipGapNorm = 0;
+    if (faceLandmarks && faceLandmarks.length > 455) {
+      const upLip = faceLandmarks[UPPER_LIP];
+      const loLip = faceLandmarks[LOWER_LIP];
+      const eyeL = faceLandmarks[OUTER_EYE_LEFT_IMG];
+      const eyeR = faceLandmarks[OUTER_EYE_RIGHT_IMG];
+      if (upLip && loLip && eyeL && eyeR) {
+        const refSpan = Math.max(0.05, distIso(eyeL, eyeR, aspect));
+        lipGapNorm = clamp01(Math.abs(loLip.y - upLip.y) / (refSpan * 0.45));
+      }
+    }
+    const mouthOpenRatio = Math.max(jawOpenScore, lipGapNorm);
 
     let usingOcclusionCache = false;
     let activeFace: CachedFace | null = null;
@@ -407,6 +578,7 @@ export class LocalVisionEngine {
       const rightOuter = faceLandmarks[OUTER_EYE_RIGHT_IMG];
       const foreheadTop = faceLandmarks[FOREHEAD_TOP];
       const chinBottom = faceLandmarks[CHIN_BOTTOM];
+      const noseBridge = faceLandmarks[NOSE_BRIDGE] ?? foreheadTop;
       const rOuterBrow = faceLandmarks[RIGHT_OUTER_BROW] ?? leftOuter;
       const lOuterBrow = faceLandmarks[LEFT_OUTER_BROW] ?? rightOuter;
       const rEyeTop = faceLandmarks[RIGHT_EYE_TOP] ?? leftOuter;
@@ -418,12 +590,21 @@ export class LocalVisionEngine {
 
       const rawEyeSpan = distIso(leftOuter, rightOuter, aspect);
       const faceHeight = distIso(foreheadTop, chinBottom, aspect);
-      // Front-on: rawEyeSpan ≈ 0.68 * faceHeight.
-      // At a 40°–60° side angle (e.g. iPad to your right), rawEyeSpan foreshortens by cos(yaw),
-      // while vertical faceHeight stays full-scale! Taking max prevents the brow halo from shrinking.
       const heightEquivSpan = faceHeight * 0.68;
       const robustScale = Math.max(0.05, rawEyeSpan, heightEquivSpan);
-      const sideAngle = heightEquivSpan > 0.04 && rawEyeSpan / heightEquivSpan < 0.82;
+
+      // True side-angle check using horizontal nose-to-cheek symmetry (face-shape independent!).
+      // Straight-on is ~0.82..1.0; only drops < 0.56 when genuinely turned/angled >30 deg sideways.
+      const noseTip = faceLandmarks[NOSE_TIP] ?? noseBridge;
+      const rightFaceEdge = faceLandmarks[234] ?? leftOuter;
+      const leftFaceEdge = faceLandmarks[454] ?? rightOuter;
+      const distToLeftImg = Math.abs(noseTip.x - rightFaceEdge.x);
+      const distToRightImg = Math.abs(leftFaceEdge.x - noseTip.x);
+      const yawSymmetry = clamp01(
+        1 - Math.abs(distToLeftImg - distToRightImg) / Math.max(0.01, distToLeftImg + distToRightImg)
+      );
+      const sideAngle = yawSymmetry < 0.56;
+
       const topDownStrength = computeTopDownStrength(
         faceLandmarks,
         rawEyeSpan,
@@ -431,6 +612,10 @@ export class LocalVisionEngine {
         sideAngle
       );
       const topDownAngle = topDownStrength >= 0.32;
+
+      const headRollDeg =
+        (Math.atan2(rightOuter.y - leftOuter.y, (rightOuter.x - leftOuter.x) * aspect) * 180) /
+        Math.PI;
 
       const forehead = pickPoints(faceLandmarks, FOREHEAD_ARC_IDX);
       const liftY = robustScale * 0.16;
@@ -447,6 +632,11 @@ export class LocalVisionEngine {
         leftEye: pickPoints(faceLandmarks, LEFT_EYE_IDX),
         rightEye: pickPoints(faceLandmarks, RIGHT_EYE_IDX),
         hairline,
+        chinPoly: pickPoints(faceLandmarks, CHIN_JAW_IDX),
+        leftCheekPoly: pickPoints(faceLandmarks, CHEEK_LEFT_IDX),
+        rightCheekPoly: pickPoints(faceLandmarks, CHEEK_RIGHT_IDX),
+        noseMouthPoly: pickPoints(faceLandmarks, NOSE_MOUTH_IDX),
+        foreheadPoly: pickPoints(faceLandmarks, FOREHEAD_CENTER_IDX),
         rightEarEdge: pickPoints(faceLandmarks, RIGHT_EAR_EDGE_IDX),
         leftEarEdge: pickPoints(faceLandmarks, LEFT_EAR_EDGE_IDX),
         rightOuterBrow: { x: rOuterBrow.x, y: rOuterBrow.y },
@@ -459,16 +649,18 @@ export class LocalVisionEngine {
           x: (upperLip.x + lowerLip.x) * 0.5,
           y: (upperLip.y + lowerLip.y) * 0.5,
         },
+        chinPoint: { x: chinBottom.x, y: chinBottom.y },
+        headCenter: { x: noseBridge.x, y: noseBridge.y },
+        headRollDeg,
+        faceHeight,
         eyeSpan: robustScale,
         sideAngle,
+        yawSymmetry,
         topDownStrength,
         topDownAngle,
       };
       this.cachedFace = activeFace;
     } else if (this.cachedFace) {
-      // If a hand is currently visible in frame (blocking the face at a side angle),
-      // hold the occlusion cache up to 5s so Stage 2 dwell completes reliably;
-      // otherwise expire after 1.5s when stepping away.
       const maxCacheMs =
         hands.length > 0 ? OCCLUSION_CACHE_WITH_HAND_MS : OCCLUSION_CACHE_MS;
       if (nowMs - this.cachedFace.timestamp <= maxCacheMs) {
@@ -479,13 +671,11 @@ export class LocalVisionEngine {
       }
     }
 
-    // Give a gentle +15% halo boost automatically when sitting at a noticeable side angle
     const sideBoost = activeFace?.sideAngle ? 1.15 : 1.0;
     const haloRadius = activeFace
       ? activeFace.eyeSpan * BASE_HALO_RATIO * options.zoneScale * sideBoost
       : 0;
 
-    // Build active zone polylines according to user's selected presets
     const activeZones: ZoneGeometry[] = [];
     const selected =
       options.activeZones.length > 0
@@ -539,6 +729,8 @@ export class LocalVisionEngine {
     let handInZone = false;
     let filteredReason: 'ear' | 'drinking' | 'foreground' | 'below-brow' | null = null;
     let closestRatio: number | null = null;
+    let poseSnapshot: FrameGeometry['poseSnapshot'] = null;
+    let handNearFaceRegion: FaceTouchRegion | 'neck' | null = null;
 
     const guardOn = options.smartFalseAlarmGuard;
     const tdStrength = activeFace?.topDownStrength ?? 0;
@@ -557,6 +749,7 @@ export class LocalVisionEngine {
       let handBelowFiltered = false;
       const perPointHits = new Map<number, boolean>();
 
+      // Highest primary plucking fingertip (smallest y = highest on screen)
       let minPrimaryTipY = Infinity;
       for (const tipIdx of PRIMARY_TIP_INDICES) {
         const tp = hand[tipIdx];
@@ -576,6 +769,8 @@ export class LocalVisionEngine {
 
           for (const zone of activeZones) {
             const isBrowZone = zone.id === 'left-brow' || zone.id === 'right-brow';
+            // Keep 100% full halo radius on and above the eyebrow; tighten downward bleed below
+            // the brow especially when a top-to-bottom camera foreshortens brow-to-eye/cheek spacing.
             const belowScale =
               guardOn && isBrowZone ? Math.max(0.46, 0.86 - tdStrength * 0.4) : 1.0;
 
@@ -589,12 +784,35 @@ export class LocalVisionEngine {
             const ratio = dAsym / zone.radius;
             if (closestRatio === null || ratio < closestRatio) {
               closestRatio = ratio;
+              const eyeSpanSafe = Math.max(0.05, activeFace.eyeSpan);
+              const eyeCenterY =
+                zone.id === 'left-brow'
+                  ? activeFace.leftEyeCenterY
+                  : zone.id === 'right-brow'
+                    ? activeFace.rightEyeCenterY
+                    : (activeFace.leftEyeCenterY + activeFace.rightEyeCenterY) * 0.5;
+              const lateralRight = (activeFace.rightOuterBrow.x - pt.x) / eyeSpanSafe;
+              const lateralLeft = (pt.x - activeFace.leftOuterBrow.x) / eyeSpanSafe;
+              poseSnapshot = {
+                closestRatio: Number(ratio.toFixed(3)),
+                relYToEye: Number(((pt.y - eyeCenterY) / eyeSpanSafe).toFixed(3)),
+                lateralOutside: Number(Math.max(lateralRight, lateralLeft).toFixed(3)),
+                pinchRatio: Number(pinchRatio.toFixed(3)),
+                handToEyeScale: Number((handSize / eyeSpanSafe).toFixed(3)),
+                primaryTipHit: isPrimaryTip,
+                topDownStrength: Number(tdStrength.toFixed(3)),
+                sideAngle: Boolean(activeFace.sideAngle),
+                zoneId: zone.id,
+              };
             }
             if (handClosestRatio === null || ratio < handClosestRatio) {
               handClosestRatio = ratio;
             }
 
             if (dAsym <= effRadius && passesPinch) {
+              // Anatomical Lower-Eye Floor for brow zones:
+              // Stops cheek, nose-bridge, under-eye, and glasses nose-pad touches from triggering
+              // when a high-mounted camera projects lower-face touches upward into the brow halo.
               if (guardOn && isBrowZone) {
                 const eyeCenterY =
                   zone.id === 'left-brow'
@@ -642,6 +860,7 @@ export class LocalVisionEngine {
                 handPrimaryHit = true;
               }
             } else if (guardOn && isBrowZone && dRaw <= effRadius && passesPinch) {
+              // Would have triggered symmetrically below the brow, cleanly caught by top-down guard
               handBelowFiltered = true;
             }
           }
@@ -693,8 +912,8 @@ export class LocalVisionEngine {
           const deepBrowCore = handClosestRatio !== null && handClosestRatio <= 0.52;
           const withinSipWindow = nowMs - this.lastDrinkingMs <= 2800;
           const avgEyeCenterY = (activeFace.leftEyeCenterY + activeFace.rightEyeCenterY) * 0.5;
-          const hardFgRatio = 1.8 - tdStrength * 0.22;
-          const softFgRatio = 1.5 - tdStrength * 0.16;
+          const hardFgRatio = 1.8 - tdStrength * 0.22; // 1.80 straight-on -> 1.58 steep top-down
+          const softFgRatio = 1.5 - tdStrength * 0.16; // 1.50 straight-on -> 1.34 steep top-down
 
           if (isDrinkingPosture || (withinSipWindow && isOpenCupGrip && !deepBrowCore)) {
             handSuppressedReason = 'drinking';
@@ -703,6 +922,8 @@ export class LocalVisionEngine {
             !handPrimaryHit &&
             minPrimaryTipY > avgEyeCenterY
           ) {
+            // Under a top-down camera, all primary fingertips are down on the nose/cheek/mouth
+            // and only a raised knuckle projected upward into the brow zone.
             handSuppressedReason = 'below-brow';
           } else if (
             handScaleRatio >= hardFgRatio ||
@@ -738,7 +959,114 @@ export class LocalVisionEngine {
           });
         }
       }
+
+      // Silent passive face-touch & neck-rub region classification
+      // Reject foreground open-air gestures (hand much closer to webcam than face) & drinking!
+      if (
+        activeFace &&
+        !handInZone &&
+        handSuppressedReason !== 'drinking' &&
+        handSuppressedReason !== 'foreground' &&
+        nowMs - this.lastDrinkingMs > 2800 &&
+        handNearFaceRegion === null
+      ) {
+        const handScaleRatio = handSize / Math.max(0.05, activeFace.eyeSpan);
+        const isForegroundGesture = handScaleRatio >= 1.52;
+
+        if (!isForegroundGesture) {
+          const touchRadius = activeFace.eyeSpan * 0.28;
+          // Use actual fingertips (thumb, index, middle, ring) — exclude middle knuckle (9)
+          // which often sits below the chin in open air while typing/resting.
+          const tipIndices = [4, 8, 12, 16] as const;
+
+          let bestRegion: FaceTouchRegion | null = null;
+          let bestDist = Infinity;
+
+          for (const idx of tipIndices) {
+            const pt = hand[idx];
+            if (!pt) continue;
+
+            const dChin = distPointToPolylineIso(pt, activeFace.chinPoly, aspect, false);
+            if (dChin <= touchRadius && dChin < bestDist) {
+              bestDist = dChin;
+              bestRegion = 'chin';
+            }
+
+            const dCheek = Math.min(
+              distPointToPolylineIso(pt, activeFace.leftCheekPoly, aspect, false),
+              distPointToPolylineIso(pt, activeFace.rightCheekPoly, aspect, false)
+            );
+            if (dCheek <= touchRadius && dCheek < bestDist) {
+              bestDist = dCheek;
+              bestRegion = 'cheek';
+            }
+
+            const dMouth = distPointToPolylineIso(pt, activeFace.noseMouthPoly, aspect, false);
+            if (dMouth <= touchRadius * 0.92 && dMouth < bestDist) {
+              bestDist = dMouth;
+              bestRegion = 'noseMouth';
+            }
+
+            const dForehead = distPointToPolylineIso(pt, activeFace.foreheadPoly, aspect, false);
+            if (dForehead <= touchRadius * 0.85 && dForehead < bestDist) {
+              bestDist = dForehead;
+              bestRegion = 'forehead';
+            }
+          }
+
+          if (bestRegion !== null) {
+            handNearFaceRegion = bestRegion;
+          } else {
+            // Only classify as neck rub if NO facial region was touched and >=2 fingertips sit on neck
+            const neckTop = activeFace.chinPoint.y + activeFace.faceHeight * 0.14;
+            const neckBottom = activeFace.chinPoint.y + activeFace.faceHeight * 0.68;
+            const neckHalfW = activeFace.eyeSpan * 0.56;
+            let neckTips = 0;
+            for (const idx of tipIndices) {
+              const pt = hand[idx];
+              if (
+                pt &&
+                pt.y >= neckTop &&
+                pt.y <= neckBottom &&
+                Math.abs((pt.x - activeFace.chinPoint.x) * aspect) <= neckHalfW
+              ) {
+                neckTips += 1;
+              }
+            }
+            if (neckTips >= 2) {
+              handNearFaceRegion = 'neck';
+            }
+          }
+        }
+      }
     }
+
+    const neckGap =
+      activeFace && activePose?.shoulderMidY !== null && activePose?.shoulderMidY !== undefined
+        ? (activePose.shoulderMidY - activeFace.chinPoint.y) / Math.max(0.05, activeFace.eyeSpan)
+        : null;
+
+    const upperBody: UpperBodySnapshot = {
+      posePresent: activePose !== null,
+      leftShoulder: activePose?.leftShoulder ?? null,
+      rightShoulder: activePose?.rightShoulder ?? null,
+      shoulderSpan: activePose?.shoulderSpan ?? null,
+      shoulderMidY: activePose?.shoulderMidY ?? null,
+      shoulderTilt: activePose?.shoulderTilt ?? null,
+      neckGap,
+      headCenter: activeFace?.headCenter ?? null,
+      headRollDeg: activeFace?.headRollDeg ?? 0,
+      facialTension,
+      mouthOpenRatio,
+      smileScore,
+      handNearFaceRegion,
+      bgHash: this.sampleBackgroundHash(video, nowMs),
+    };
+
+    const headPos = activeFace?.headCenter ?? null;
+    const faceEdgeClipped = Boolean(
+      headPos && (headPos.x < 0.16 || headPos.x > 0.84 || headPos.y < 0.14 || headPos.y > 0.86)
+    );
 
     return {
       videoWidth: video.videoWidth,
@@ -746,7 +1074,10 @@ export class LocalVisionEngine {
       facePresent: activeFace !== null,
       usingOcclusionCache,
       sideAngle: Boolean(activeFace?.sideAngle),
+      yawSymmetry: activeFace?.yawSymmetry ?? 1,
       topDownAngle: Boolean(activeFace?.topDownAngle),
+      topDownStrength: activeFace?.topDownStrength ?? 0,
+      faceEdgeClipped,
       faceOval: activeFace?.faceOval ?? [],
       leftEye: activeFace?.leftEye ?? [],
       rightEye: activeFace?.rightEye ?? [],
@@ -757,13 +1088,15 @@ export class LocalVisionEngine {
       handInZone,
       filteredReason,
       closestRatio,
+      poseSnapshot,
+      upperBody,
     };
   }
 
   /**
    * Evaluates how directly front-facing and eye-level the user's face appears in a candidate camera.
    * Used when multiple cameras exist (e.g. side MacBook webcam + front Logitech desk webcam)
-   * to automatically pick the camera directly in front of the user's face.
+   * to automatically pick the camera most directly in front of the user's face.
    */
   evaluateFrontFacingScore(
     video: HTMLVideoElement,
@@ -802,8 +1135,8 @@ export class LocalVisionEngine {
     const foreheadTop = lms[FOREHEAD_TOP];
     const chinBottom = lms[CHIN_BOTTOM];
     const noseTip = lms[NOSE_TIP] ?? lms[NOSE_BRIDGE];
-    const rightEdge = lms[234];
-    const leftEdge = lms[454];
+    const rightEdge = lms[234]; // image-left edge of face
+    const leftEdge = lms[454]; // image-right edge of face
 
     const rawEyeSpan = distIso(leftOuter, rightOuter, aspect);
     const faceHeight = Math.max(0.05, distIso(foreheadTop, chinBottom, aspect));
@@ -813,6 +1146,7 @@ export class LocalVisionEngine {
     const topDownStrength = computeTopDownStrength(lms, rawEyeSpan, faceHeight, sideAngle);
     const pitchScore = Math.max(0.25, 1 - topDownStrength * 0.65);
 
+    // Nose-to-face-edge horizontal symmetry: 1.0 when looking straight at camera, drops sharply at side angles
     const distToLeftImg = Math.abs(noseTip.x - rightEdge.x);
     const distToRightImg = Math.abs(leftEdge.x - noseTip.x);
     const yawSymmetry = Math.max(
@@ -820,9 +1154,11 @@ export class LocalVisionEngine {
       1 - Math.abs(distToLeftImg - distToRightImg) / Math.max(0.01, distToLeftImg + distToRightImg)
     );
 
+    // Centering bonus (camera straight in front of you keeps your face near the center)
     const centerOffset = Math.hypot(noseTip.x - 0.5, noseTip.y - 0.46);
     const centerScore = Math.max(0, 1 - centerOffset * 1.45);
 
+    // Clear visible face size bonus (sweet spot 0.09..0.42 eyeSpan)
     const sizeScore =
       rawEyeSpan >= 0.09 && rawEyeSpan <= 0.42
         ? 1
@@ -841,6 +1177,8 @@ export class LocalVisionEngine {
 
   resetCache(): void {
     this.cachedFace = null;
+    this.cachedPose = null;
+    this.lastBgHash = null;
   }
 
   private closeModels(): void {
@@ -854,13 +1192,19 @@ export class LocalVisionEngine {
     } catch {
       // ignore
     }
+    try {
+      this.poseLandmarker?.close();
+    } catch {
+      // ignore
+    }
     this.faceLandmarker = null;
     this.handLandmarker = null;
+    this.poseLandmarker = null;
   }
 
   dispose(): void {
     this.closeModels();
-    this.cachedFace = null;
+    this.resetCache();
   }
 }
 

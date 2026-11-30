@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { getPipAudioTrack, setVideoPiPAudioActive } from '../lib/audio';
 import { formatDuration } from '../lib/storage';
-import type { EngineStatus, PiPKind, ThemeMode } from '../types';
+import type { EngineStatus, PiPKind, PostureState, RestlessnessLevel, ThemeMode, WorkContext } from '../types';
 
 interface DocumentPiPApi {
   requestWindow: (opts?: { width?: number; height?: number }) => Promise<Window>;
@@ -33,6 +33,14 @@ export interface PipCanvasState {
   fps: number;
   dwellSec: number;
   stage2DwellSec: number;
+  // Still Rhythm ambient fields
+  workContext: WorkContext;
+  postureState: PostureState;
+  boutSeconds: number;
+  sitWindowMinutes: number;
+  standWindowMinutes: number;
+  restlessnessScore: number;
+  restlessnessLevel: RestlessnessLevel;
 }
 
 export type AutoPipPermissionState = 'granted' | 'prompt' | 'denied' | 'unknown';
@@ -114,28 +122,22 @@ export function usePictureInPicture(
     const accent = isDark ? '#D97757' : '#C96442';
     const sage = isDark ? '#7DA388' : '#587B64';
 
-    // Top row: Brand + Face/Hands status
     ctx.font = '500 20px Georgia, serif';
     ctx.fillStyle = ink;
     ctx.fillText('Still', 28, 38);
 
-    const faceLabel = !isRunning
-      ? 'Session paused'
-      : camBroken
-        ? 'Camera stopped'
-        : s.faceState === 'away'
-          ? 'No face in frame'
-          : s.faceState === 'cached'
-            ? `Cached · ${s.handsCount}h`
-            : `${s.sideAngle ? 'Side angle' : 'Face locked'} · ${s.handsCount} ${s.handsCount === 1 ? 'hand' : 'hands'}`;
+    const boutMins = Math.floor(s.boutSeconds / 60);
+    const postureTag =
+      s.workContext === 'desk'
+        ? `${s.postureState === 'standing' ? 'Standing' : 'Sitting'} · ${boutMins}m`
+        : 'On the go';
 
     ctx.font = '500 13px -apple-system, BlinkMacSystemFont, sans-serif';
     ctx.fillStyle = camBroken ? accent : inkMuted;
     ctx.textAlign = 'right';
-    ctx.fillText(faceLabel, w - 28, 36);
+    ctx.fillText(isRunning ? postureTag : 'Session paused', w - 28, 36);
     ctx.textAlign = 'left';
 
-    // Explicit Camera + Live Detection Confirmation Pill (shows ticking frame counter #)
     const pillX = 28;
     const pillY = 50;
     const pillW = w - 56;
@@ -155,7 +157,6 @@ export function usePictureInPicture(
     ctx.roundRect(pillX, pillY, pillW, pillH, 8);
     ctx.fill();
 
-    // Pulsing live camera indicator dot inside the confirmation pill
     const dotX = pillX + 15;
     const dotY = pillY + pillH / 2;
     ctx.beginPath();
@@ -164,18 +165,17 @@ export function usePictureInPicture(
     ctx.fill();
 
     const confirmLine = !isRunning
-      ? 'Camera off · Tap Begin session to watch'
+      ? 'Camera off · Click Begin session'
       : camBroken
-        ? 'Camera paused by browser · Return or use Split View'
+        ? 'Camera paused by browser · Return to tab'
         : camActivelyDetecting
-          ? `Camera in use · Detecting live (${s.fps.toFixed(1)} FPS · #${s.detectCount})`
+          ? `Watching locally (${s.fps.toFixed(1)} FPS) · ${s.restlessnessLevel === 'restless' ? 'Restless' : s.restlessnessLevel === 'stirring' ? 'Stirring' : 'Settled'}`
           : 'Camera starting · Waiting for first frame…';
 
     ctx.font = '500 13px -apple-system, BlinkMacSystemFont, sans-serif';
     ctx.fillStyle = camBroken ? accent : camActivelyDetecting ? sage : inkMuted;
     ctx.fillText(confirmLine, pillX + 28, pillY + 20);
 
-    // Main headline (personalized with userName when set)
     const title = camBroken
       ? 'Detection paused'
       : isAlert
@@ -189,14 +189,15 @@ export function usePictureInPicture(
           : !isRunning
             ? 'Paused'
             : s.faceState === 'away'
-              ? 'Angle iPad toward your face'
-              : 'Hands at ease';
+              ? 'Waiting until you return'
+              : s.restlessnessLevel === 'restless'
+                ? 'A brief breath could help.'
+                : 'Hands at ease.';
 
-    ctx.font = '400 26px Georgia, serif';
+    ctx.font = '400 25px Georgia, serif';
     ctx.fillStyle = camBroken || isAlert ? accent : ink;
     ctx.fillText(title, 28, 126);
 
-    // Live dwell progress bar
     const barX = 28;
     const barY = 144;
     const barW = w - 56;
@@ -213,7 +214,6 @@ export function usePictureInPicture(
       ctx.fill();
     }
 
-    // Bottom hairline & calm summary
     ctx.strokeStyle = isDark ? 'rgba(242,239,232,0.12)' : 'rgba(31,30,28,0.1)';
     ctx.lineWidth = 1;
     ctx.beginPath();
@@ -231,7 +231,6 @@ export function usePictureInPicture(
     ctx.fillText(formatDuration(s.calmSeconds), 28, h - 20);
     ctx.fillText(String(s.urgesRedirected), 210, h - 20);
 
-    // Flush newly painted frame into the MediaStream immediately (eliminates delayed orange blip!)
     const vTrack = streamRef.current?.getVideoTracks()[0] as
       | (MediaStreamTrack & { requestFrame?: () => void })
       | undefined;
@@ -242,10 +241,6 @@ export function usePictureInPicture(
     }
   }, []);
 
-  /**
-   * Pre-warm the Canvas -> MediaStream (+ audio track) -> <video> pipeline BEFORE "Float PiP"
-   * so iPadOS / macOS Safari already has readyState >= 2 and can enter PiP SYNCHRONOUSLY.
-   */
   const primeCanvasVideo = useCallback(() => {
     const canvas = canvasRef.current;
     const video = pipVideoRef.current as WebKitVideoElement | null;
@@ -278,7 +273,6 @@ export function usePictureInPicture(
       video.srcObject = streamRef.current;
     }
 
-    // Keep muted while pre-warming; unmuted inside Float PiP tap gesture so chime plays via PiP
     if (pipKind !== 'video') {
       video.muted = true;
     }
@@ -291,7 +285,6 @@ export function usePictureInPicture(
     }
   }, [drawCanvasFrame, pipKind]);
 
-  // Pre-warm on mount + first pointer gesture (handles Safari autoplay policy cleanly)
   useEffect(() => {
     if ('documentPictureInPicture' in window) return;
 
@@ -302,7 +295,6 @@ export function usePictureInPicture(
     };
     window.addEventListener('pointerdown', onFirstTouch, { passive: true, once: true });
 
-    // Light keep-alive frame every 1s so captureStream stays alive & readyState >= 2
     const keepAlive = window.setInterval(() => {
       if (streamRef.current) {
         drawCanvasFrame();
@@ -315,7 +307,6 @@ export function usePictureInPicture(
     };
   }, [drawCanvasFrame, primeCanvasVideo]);
 
-  // Instant reactive redraw whenever alert / dwell / face / count state changes while in Video PiP!
   useEffect(() => {
     if (pipKind !== 'video') return;
     drawCanvasFrame();
@@ -331,17 +322,18 @@ export function usePictureInPicture(
     canvasState.cameraStalled,
     canvasState.detectCount,
     canvasState.calmSeconds,
+    canvasState.postureState,
+    canvasState.boutSeconds,
+    canvasState.restlessnessLevel,
     drawCanvasFrame,
   ]);
 
-  // Smooth periodic pulse refresh while Video PiP is actively floating
   useEffect(() => {
     if (pipKind !== 'video') return;
     const timer = window.setInterval(drawCanvasFrame, 200);
     return () => window.clearInterval(timer);
   }, [pipKind, drawCanvasFrame]);
 
-  // Sync theme attribute on Document PiP window whenever theme changes
   useEffect(() => {
     if (pipWindow && !pipWindow.closed) {
       pipWindow.document.documentElement.setAttribute('data-theme', canvasState.theme);
@@ -375,13 +367,8 @@ export function usePictureInPicture(
     video.addEventListener('webkitpresentationmodechanged', onWebKitChange);
   }, []);
 
-  /**
-   * Attempts to enter native video PiP SYNCHRONOUSLY on a ready video element.
-   * Prefers Safari WebKit presentation mode on iPadOS/macOS Safari, then W3C requestPictureInPicture.
-   */
   const tryEnterVideoPiPSync = useCallback(
     async (video: WebKitVideoElement): Promise<{ ok: boolean; error?: string }> => {
-      // 1. Safari / iPadOS WebKit API (must run synchronously inside tap gesture)
       if (
         typeof video.webkitSupportsPresentationMode === 'function' &&
         typeof video.webkitSetPresentationMode === 'function' &&
@@ -399,7 +386,6 @@ export function usePictureInPicture(
         }
       }
 
-      // 2. Standard W3C Picture-in-Picture API
       if (typeof video.requestPictureInPicture === 'function') {
         try {
           attachLeaveListeners(video);
@@ -455,10 +441,10 @@ export function usePictureInPicture(
       const silent = Boolean(opts?.silent);
       if (openingRef.current) return;
 
-      // 1. Desktop Chrome / Edge: Document Picture-in-Picture (interactive mini HTML window)
       const docPiP = (window as unknown as { documentPictureInPicture?: DocumentPiPApi })
         .documentPictureInPicture;
 
+      // Avoid close-and-reopen flicker if Document PiP window is already open
       if (docPiP?.window && !docPiP.window.closed) {
         return;
       }
@@ -471,25 +457,24 @@ export function usePictureInPicture(
       try {
         if (docPiP?.requestWindow) {
           try {
-            const win = await docPiP.requestWindow({ width: 344, height: 310 });
+            const win = await docPiP.requestWindow({ width: 344, height: 356 });
             win.document.documentElement.setAttribute('data-theme', stateRef.current.theme);
-            win.document.title = 'Still · Floating';
+            win.document.title = 'Still';
 
+            // Inline all same-origin CSS rules directly from memory so the floating window
+            // renders styled immediately on frame 0 and never breaks (404) after a new deploy.
             for (const sheet of Array.from(document.styleSheets)) {
               try {
-                if (sheet.href) {
-                  const link = win.document.createElement('link');
-                  link.rel = 'stylesheet';
-                  link.href = sheet.href;
-                  win.document.head.appendChild(link);
-                } else if (sheet.cssRules) {
+                const cssText = Array.from(sheet.cssRules)
+                  .map((r) => r.cssText)
+                  .join('\n');
+                if (cssText) {
                   const style = win.document.createElement('style');
-                  style.textContent = Array.from(sheet.cssRules)
-                    .map((r) => r.cssText)
-                    .join('\n');
+                  style.textContent = cssText;
                   win.document.head.appendChild(style);
                 }
               } catch {
+                // Cross-origin stylesheet (e.g. Google Fonts) -> safe to link externally
                 if (sheet.href) {
                   const link = win.document.createElement('link');
                   link.rel = 'stylesheet';
@@ -520,20 +505,17 @@ export function usePictureInPicture(
           }
         }
 
-        // 2. Safari / iPadOS: Synchronous Video PiP on pre-warmed Canvas stream
         const pipVideo = pipVideoRef.current as WebKitVideoElement | null;
         if (pipVideo) {
           primeCanvasVideo();
 
           if (pipVideo.readyState >= 1) {
-            // Unmute inside user gesture so singing-bowl chimes play through the PiP video's OS audio session
             pipVideo.muted = false;
             pipVideo.volume = 1;
             const res = await tryEnterVideoPiPSync(pipVideo);
             if (res.ok) {
               setVideoPiPAudioActive(true);
               setPipKind('video');
-              // Safari often pauses other <video> elements when one enters PiP — immediately resume camera!
               const nudgeCamera = () => {
                 const cam = cameraVideoRef?.current;
                 if (cam && cam.paused && cam.srcObject) {
@@ -550,7 +532,6 @@ export function usePictureInPicture(
           }
         }
 
-        // 3. Fallback for iPadOS builds that disallow canvas.captureStream PiP:
         const camVideo = cameraVideoRef?.current as WebKitVideoElement | null;
         if (camVideo && camVideo.readyState >= 1 && camVideo.srcObject) {
           const camRes = await tryEnterVideoPiPSync(camVideo);
@@ -562,26 +543,15 @@ export function usePictureInPicture(
 
         if (silent) return;
 
-        // 4. If canvas video was cold (readyState === 0 on first tap), prompt second tap
         if (pipVideo && pipVideo.readyState === 0) {
           primeCanvasVideo();
-          setPipError(
-            'Picture-in-Picture is now warmed up — tap "Float PiP" one more time to pop it out.'
-          );
+          setPipError('Mini-window is warmed up — click "Float mini-window" once more to pop it out.');
           return;
         }
 
-        const ua = navigator.userAgent;
-        const isCriOS = /CriOS/i.test(ua);
-        if (isCriOS) {
-          setPipError(
-            'Chrome on iPadOS restricts programmatic web PiP. Open Still in Safari on iPad (or use iPad Split View / Slide Over) to float Still beside other apps.'
-          );
-        } else {
-          setPipError(
-            'This browser blocked floating PiP. On iPadOS Safari, make sure Settings → Multitasking & Gestures → Picture in Picture is on, or start a session first and try again (Split View / Slide Over also keeps Still visible).'
-          );
-        }
+        setPipError(
+          'This browser blocked floating mini-window mode. Desktop Chrome and Edge support it best.'
+        );
       } finally {
         openingRef.current = false;
       }
@@ -620,7 +590,7 @@ export function usePictureInPicture(
           }
         };
       } catch {
-        // Browser does not expose automatic-picture-in-picture permission query
+        // Browser does not expose the automatic-picture-in-picture permission query
       }
     };
 
@@ -633,8 +603,8 @@ export function usePictureInPicture(
     };
   }, []);
 
-  // Automatic Picture-in-Picture on tab switch (Desktop Chrome 120+ / Edge)
-  // Registered early as soon as session starts and kept stable across PiP state changes.
+  // Register MediaSession 'enterpictureinpicture' as soon as the session starts (including while
+  // models warm up or front-facing cameras are scanned) and keep it stable across PiP state changes.
   const isSessionActive =
     canvasState.status === 'requesting-camera' ||
     canvasState.status === 'loading-models' ||
@@ -673,7 +643,6 @@ export function usePictureInPicture(
     }
 
     try {
-      // Feature-probe support cleanly (Safari throws TypeError on unknown action 'enterpictureinpicture')
       if (canRegister) {
         ms.setActionHandler('enterpictureinpicture' as MediaSessionAction, () => {
           void openPiPRef.current({ silent: true });

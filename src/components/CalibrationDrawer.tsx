@@ -5,6 +5,8 @@ import type {
   DetectionZoneId,
   FrameGeometry,
   Point2D,
+  PostureCalibration,
+  PostureState,
   PreviewMode,
   StillSettings,
   VisionDiagnostics,
@@ -12,11 +14,15 @@ import type {
 
 interface CalibrationDrawerProps {
   expanded: boolean;
+  inline?: boolean;
   onToggleExpand: () => void;
   settings: StillSettings;
+  calibration: PostureCalibration;
   availableCameras: CameraDeviceOption[];
   onUpdateSettings: (patch: Partial<StillSettings>) => void;
   onSelectCamera: (deviceId: string) => void;
+  onCaptureNeutralPosture: () => void;
+  onCapturePostureReference: (which: PostureState) => void;
   videoRef: React.RefObject<HTMLVideoElement | null>;
   frameGeometry: FrameGeometry | null;
   dwellSec: number;
@@ -44,11 +50,15 @@ function drawMirroredPoly(
 
 export function CalibrationDrawer({
   expanded,
+  inline = false,
   onToggleExpand,
   settings,
+  calibration,
   availableCameras,
   onUpdateSettings,
   onSelectCamera,
+  onCaptureNeutralPosture,
+  onCapturePostureReference,
   videoRef,
   frameGeometry,
   dwellSec,
@@ -57,7 +67,6 @@ export function CalibrationDrawer({
 }: CalibrationDrawerProps) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
 
-  // Render mirrored Silhouette or Camera calibration preview onto canvas
   useEffect(() => {
     if (!expanded) return;
     const canvas = canvasRef.current;
@@ -115,7 +124,13 @@ export function CalibrationDrawer({
       ctx.globalAlpha = 0.28;
       ctx.lineWidth = 1.5;
       ctx.beginPath();
-      ctx.ellipse(w / 2, h / 2, 58, 74, 0, 0, Math.PI * 2);
+      ctx.ellipse(w / 2, h / 2 - 12, 52, 66, 0, 0, Math.PI * 2);
+      ctx.stroke();
+
+      // Subtle shoulder line placeholder
+      ctx.beginPath();
+      ctx.moveTo(w / 2 - 84, h / 2 + 86);
+      ctx.quadraticCurveTo(w / 2, h / 2 + 72, w / 2 + 84, h / 2 + 86);
       ctx.stroke();
 
       ctx.strokeStyle = accent;
@@ -123,10 +138,10 @@ export function CalibrationDrawer({
       ctx.lineWidth = 2.5;
       ctx.lineCap = 'round';
       ctx.beginPath();
-      ctx.arc(w / 2 - 22, h / 2 - 12, 16, Math.PI * 1.15, Math.PI * 1.85);
+      ctx.arc(w / 2 - 20, h / 2 - 22, 14, Math.PI * 1.15, Math.PI * 1.85);
       ctx.stroke();
       ctx.beginPath();
-      ctx.arc(w / 2 + 22, h / 2 - 12, 16, Math.PI * 1.15, Math.PI * 1.85);
+      ctx.arc(w / 2 + 20, h / 2 - 22, 14, Math.PI * 1.15, Math.PI * 1.85);
       ctx.stroke();
       ctx.restore();
       return;
@@ -148,18 +163,46 @@ export function CalibrationDrawer({
       }
     }
 
+    const mapPoint = (p: Point2D): Point2D => ({
+      x: offsetX + (1 - p.x) * mapW,
+      y: offsetY + p.y * mapH,
+    });
+
     const mapPts = (pts: Point2D[]): Point2D[] =>
       pts.map((p) => ({
         x: 1 - (offsetX + (1 - p.x) * mapW) / w,
         y: (offsetY + p.y * mapH) / h,
       }));
 
+    // Draw subtle shoulder posture line from PoseLandmarker Lite
+    const { leftShoulder, rightShoulder } = frameGeometry.upperBody;
+    if (leftShoulder && rightShoulder) {
+      const l = mapPoint(leftShoulder);
+      const r = mapPoint(rightShoulder);
+      ctx.save();
+      ctx.strokeStyle = sage;
+      ctx.globalAlpha = 0.55;
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.moveTo(l.x, l.y);
+      ctx.lineTo(r.x, r.y);
+      ctx.stroke();
+
+      ctx.fillStyle = sage;
+      ctx.globalAlpha = 0.85;
+      for (const pt of [l, r]) {
+        ctx.beginPath();
+        ctx.arc(pt.x, pt.y, 4.5, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      ctx.restore();
+    }
+
     if (frameGeometry.facePresent) {
       const oval = mapPts(frameGeometry.faceOval);
       const leftEye = mapPts(frameGeometry.leftEye);
       const rightEye = mapPts(frameGeometry.rightEye);
 
-      // Face oval outline
       ctx.save();
       drawMirroredPoly(ctx, oval, w, h, true);
       ctx.strokeStyle = showCamera ? 'rgba(255,255,255,0.35)' : inkMuted;
@@ -169,7 +212,6 @@ export function CalibrationDrawer({
       ctx.stroke();
       ctx.restore();
 
-      // Subtle eye curves in silhouette mode
       if (!showCamera) {
         ctx.save();
         ctx.strokeStyle = inkMuted;
@@ -182,7 +224,6 @@ export function CalibrationDrawer({
         ctx.restore();
       }
 
-      // Draw every active detection zone with its exact isotropic halo radius
       for (const zone of frameGeometry.activeZones) {
         const pts = mapPts(zone.points);
         if (pts.length < 2) continue;
@@ -203,7 +244,6 @@ export function CalibrationDrawer({
       }
     }
 
-    // Fingertip markers
     for (const tip of frameGeometry.fingertips) {
       const fx = offsetX + (1 - tip.x) * mapW;
       const fy = offsetY + tip.y * mapH;
@@ -235,42 +275,146 @@ export function CalibrationDrawer({
 
   const toggleZone = (id: DetectionZoneId) => {
     const exists = settings.activeZones.includes(id);
-    if (exists && settings.activeZones.length <= 1) {
-      // Keep at least one detection zone enabled
-      return;
-    }
+    if (exists && settings.activeZones.length <= 1) return;
     const next = exists
       ? settings.activeZones.filter((z) => z !== id)
       : [...settings.activeZones, id];
     onUpdateSettings({ activeZones: next });
   };
 
-  return (
-    <section className="calibration-section" aria-label="Calibration and preview">
-      <button
-        type="button"
-        id="btn-toggle-calibration"
-        className="calibration-toggle"
-        aria-expanded={expanded}
-        onClick={onToggleExpand}
-      >
-        <div className="calibration-toggle-left">
-          <span className="calibration-toggle-title">Calibration, zones &amp; preview</span>
-          <span className="calibration-toggle-meta">
-            {sessionRunning
-              ? `${diagnostics.fps.toFixed(1)} FPS · Local${diagnostics.delegate ? ` · ${diagnostics.delegate}` : ''}${diagnostics.wakeLockActive ? ' · Wake Lock' : ''}`
-              : diagnostics.modelsCached
-                ? '100% local · Offline models ready'
-                : '100% local · On-device vision'}
-          </span>
-        </div>
-        <span className={`chevron ${expanded ? 'chevron--open' : ''}`} aria-hidden="true">
-          ▾
-        </span>
-      </button>
+  const sitStandCalibrated =
+    calibration.sitFaceY !== null && calibration.standFaceY !== null;
 
-      {expanded && (
-        <div className="calibration-body">
+  return (
+    <section
+      className={inline ? 'calibration-inline' : 'calibration-section'}
+      aria-label="Camera, calibration and preview"
+    >
+      {!inline && (
+        <button
+          type="button"
+          id="btn-toggle-calibration"
+          className="calibration-toggle"
+          aria-expanded={expanded}
+          onClick={onToggleExpand}
+        >
+          <div className="calibration-toggle-left">
+            <span className="calibration-toggle-title">Camera, desk calibration &amp; preview</span>
+            <span className="calibration-toggle-meta">
+              {sessionRunning
+                ? `${diagnostics.fps.toFixed(1)} FPS · Local${diagnostics.poseActive ? ' · Shoulders visible' : ''}`
+                : diagnostics.modelsCached
+                  ? '100% local · Offline models ready'
+                  : 'Pick Logitech or laptop camera · Save sitting & standing'}
+            </span>
+          </div>
+          <span className={`chevron ${expanded ? 'chevron--open' : ''}`} aria-hidden="true">
+            ▾
+          </span>
+        </button>
+      )}
+
+      {(inline || expanded) && (
+        <div className={inline ? 'calibration-body calibration-body--inline' : 'calibration-body'}>
+          {/* Camera Selector (Automatic front-facing vs manual pick) */}
+          {availableCameras.length > 0 && (
+            <div className="camera-picker-row">
+              <div className="slider-head">
+                <label htmlFor="select-camera-drawer" className="slider-label">
+                  Active front camera
+                </label>
+                {availableCameras.length >= 2 && sessionRunning && (
+                  <button
+                    type="button"
+                    className="text-link-btn"
+                    onClick={() => onSelectCamera('')}
+                  >
+                    Re-scan front camera
+                  </button>
+                )}
+              </div>
+              <select
+                id="select-camera-drawer"
+                className="editorial-select"
+                value={settings.selectedCameraId}
+                onChange={(e) => onSelectCamera(e.target.value)}
+              >
+                <option value="">Automatic (scans connected cameras &amp; picks front view)</option>
+                {availableCameras.map((cam) => (
+                  <option key={cam.deviceId} value={cam.deviceId}>
+                    {cam.label}
+                  </option>
+                ))}
+              </select>
+            </div>
+          )}
+
+          {/* Dual-Camera Sit/Stand Accuracy Toggle */}
+          <div className="pinch-filter-row">
+            <div className="toggle-copy">
+              <span className="slider-label">Use both cameras for sit/stand accuracy</span>
+              <span className="toggle-desc">
+                Quietly cross-checks your second camera at low resolution at your desk so sitting vs.
+                standing changes are detected cleanly and auto-learned from your confirmations.
+              </span>
+            </div>
+            <button
+              type="button"
+              id="toggle-dual-camera"
+              role="switch"
+              aria-checked={settings.dualCameraSitStand}
+              aria-label="Toggle dual-camera sitting and standing detection"
+              className={`switch ${settings.dualCameraSitStand ? 'switch--on' : ''}`}
+              onClick={() =>
+                onUpdateSettings({ dualCameraSitStand: !settings.dualCameraSitStand })
+              }
+            >
+              <span className="switch-thumb" />
+            </button>
+          </div>
+
+          {/* 1-Tap Desk Posture & Sit/Stand Calibration */}
+          <div className="posture-cal-box">
+            <div className="slider-head">
+              <span className="slider-label">Manual desk calibration (optional)</span>
+              <span className="slider-value">
+                {sitStandCalibrated
+                  ? calibration.confirmedSwitches > 0
+                    ? `Learned (${calibration.confirmedSwitches} confirmed)`
+                    : 'Sit & stand saved'
+                  : 'Auto-learns as you confirm'}
+              </span>
+            </div>
+            <p className="toggle-desc">
+              Save your comfortable posture so Still knows when you start leaning forward.
+              Saving sitting and standing lets it tell them apart automatically — even when your
+              Logitech camera moves up and down with a standing desk.
+            </p>
+            <div className="welcome-actions">
+              <button
+                type="button"
+                className="btn btn-subtle btn-sm"
+                onClick={onCaptureNeutralPosture}
+              >
+                {calibration.neutralEyeSpan ? 'Update comfortable posture' : 'Save comfortable posture'}
+              </button>
+              <button
+                type="button"
+                className="btn btn-subtle btn-sm"
+                onClick={() => onCapturePostureReference('sitting')}
+              >
+                {calibration.sitFaceY !== null ? '✓ Sitting saved' : 'Save sitting'}
+              </button>
+              <button
+                type="button"
+                className="btn btn-subtle btn-sm"
+                onClick={() => onCapturePostureReference('standing')}
+              >
+                {calibration.standFaceY !== null ? '✓ Standing saved' : 'Save standing'}
+              </button>
+            </div>
+          </div>
+
           <div className="preview-toolbar">
             <div className="segmented" role="group" aria-label="Preview mode">
               <button
@@ -294,57 +438,20 @@ export function CalibrationDrawer({
                 : diagnostics.cameraState !== 'live'
                   ? 'Camera paused by OS'
                   : frameGeometry?.filteredReason === 'ear'
-                    ? 'Ignoring ear touch'
+                    ? 'Ignored · ear / temple touch'
                     : frameGeometry?.filteredReason === 'drinking'
-                      ? 'Ignoring drink / glass'
+                      ? 'Ignored · drinking from glass'
                       : frameGeometry?.filteredReason === 'below-brow'
-                        ? 'Ignoring below-brow overlap'
+                        ? 'Ignored · below-brow overlap'
                         : frameGeometry?.filteredReason === 'foreground'
-                          ? 'Hand in foreground (ignored)'
+                          ? 'Ignored · hand closer to camera'
                           : diagnostics.faceState === 'detected'
-                            ? `${diagnostics.topDownAngle ? 'Top-down · tuned' : diagnostics.sideAngle ? 'Side angle · boosted' : 'Face locked'} · ${diagnostics.handsCount} ${diagnostics.handsCount === 1 ? 'hand' : 'hands'}`
+                            ? `${diagnostics.topDownAngle ? 'Top-down · tuned' : diagnostics.poseActive ? 'Face & shoulders locked' : 'Face locked'} · ${diagnostics.handsCount} ${diagnostics.handsCount === 1 ? 'hand' : 'hands'}`
                             : diagnostics.faceState === 'cached'
-                              ? 'Occlusion cache active (up to 5s)'
+                              ? 'Holding zone steady'
                               : 'Face out of frame'}
             </span>
           </div>
-
-          {/* Camera picker (auto picks front-facing desk camera over side laptop camera) */}
-          {availableCameras.length > 0 && (
-            <div className="camera-picker-row">
-              <div className="slider-head">
-                <label htmlFor="select-cal-camera" className="slider-label">
-                  Camera
-                </label>
-                {sessionRunning && availableCameras.length >= 2 ? (
-                  <button
-                    type="button"
-                    className="text-link-btn"
-                    onClick={() => onSelectCamera('')}
-                  >
-                    Re-scan front camera
-                  </button>
-                ) : (
-                  <span className="slider-value">
-                    {diagnostics.cameraLabel || 'Auto front-facing'}
-                  </span>
-                )}
-              </div>
-              <select
-                id="select-cal-camera"
-                className="editorial-select"
-                value={settings.selectedCameraId}
-                onChange={(e) => onSelectCamera(e.target.value)}
-              >
-                <option value="">Automatic (pick camera straight in front of face)</option>
-                {availableCameras.map((cam) => (
-                  <option key={cam.deviceId} value={cam.deviceId}>
-                    {cam.label}
-                  </option>
-                ))}
-              </select>
-            </div>
-          )}
 
           <div className="preview-frame">
             <canvas
@@ -354,7 +461,7 @@ export function CalibrationDrawer({
               className="preview-canvas"
               aria-label={
                 settings.previewMode === 'silhouette'
-                  ? 'Abstract detection zone silhouette preview'
+                  ? 'Abstract detection zone and shoulder silhouette preview'
                   : 'Mirrored camera preview with detection zone overlay'
               }
             />
@@ -363,7 +470,7 @@ export function CalibrationDrawer({
           {/* Live dwell bar */}
           <div className="dwell-meter-block">
             <div className="dwell-meter-labels">
-              <span>Active zone proximity dwell</span>
+              <span>Watched brow-zone dwell</span>
               <span className="tabular">{dwellSec.toFixed(1)}s</span>
             </div>
             <div className="dwell-track">
@@ -384,7 +491,7 @@ export function CalibrationDrawer({
           {/* Custom Zone Presets */}
           <div className="zone-presets-block">
             <div className="slider-head">
-              <span className="slider-label">Watched zones</span>
+              <span className="slider-label">Watched alert zones</span>
               <span className="slider-value">Choose 1 or more</span>
             </div>
             <div className="tag-row" role="group" aria-label="Detection zones">
@@ -463,7 +570,7 @@ export function CalibrationDrawer({
 
             <label className="slider-row" htmlFor="slider-zone-scale">
               <div className="slider-head">
-                <span className="slider-label">Halo radius (eye-width normalized)</span>
+                <span className="slider-label">Watched zone size</span>
                 <span className="slider-value tabular">
                   {settings.zoneScale < 0.85
                     ? 'Tight'
@@ -487,7 +594,6 @@ export function CalibrationDrawer({
             </label>
           </div>
 
-          {/* High-Recall Ear-Touch & Drinking Precision Guard */}
           <div className="pinch-filter-row">
             <div className="toggle-copy">
               <span className="slider-label">
@@ -495,8 +601,8 @@ export function CalibrationDrawer({
               </span>
               <span className="toggle-desc">
                 Uses hand-to-face depth scale, ear &amp; eye-line boundaries, sipping cues, and
-                top-down camera angle compensation to cut false alarms while keeping full eyebrow
-                recall.
+                top-down camera angle compensation to reduce false alarms while keeping eyebrow
+                recall high.
               </span>
             </div>
             <button
@@ -504,7 +610,7 @@ export function CalibrationDrawer({
               id="toggle-smart-guard"
               role="switch"
               aria-checked={settings.smartFalseAlarmGuard}
-              aria-label="Toggle ear-touch and drinking false-alarm guard"
+              aria-label="Toggle ear touch and drinking false-alarm guard"
               className={`switch ${settings.smartFalseAlarmGuard ? 'switch--on' : ''}`}
               onClick={() =>
                 onUpdateSettings({ smartFalseAlarmGuard: !settings.smartFalseAlarmGuard })
@@ -514,10 +620,9 @@ export function CalibrationDrawer({
             </button>
           </div>
 
-          {/* Pinch-Aware Filter Toggle */}
           <div className="pinch-filter-row">
             <div className="toggle-copy">
-              <span className="slider-label">Pinch-posture filter (reduces false alarms)</span>
+              <span className="slider-label">Pinch-posture filter (stricter)</span>
               <span className="toggle-desc">
                 Only alert when thumb &amp; index/middle fingertips are pinched close together —
                 ignores open-palm resting or quick glasses adjustments.

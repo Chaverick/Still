@@ -1,4 +1,4 @@
-const SHELL_CACHE = 'still-shell-v10';
+const SHELL_CACHE = 'still-shell-v11';
 const MODEL_CACHE = 'still-models-v1';
 
 const SHELL_ASSETS = [
@@ -14,6 +14,7 @@ const SHELL_ASSETS = [
 const MODEL_ASSETS = [
   './models/face_landmarker.task',
   './models/hand_landmarker.task',
+  './models/pose_landmarker_lite.task',
 ];
 
 self.addEventListener('install', (event) => {
