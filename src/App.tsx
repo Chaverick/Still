@@ -18,8 +18,8 @@ import {
   getEmptyBucket,
   getEmptyDay,
   getFiveMinSlotIndex,
+  getIntroPreference,
   getLocalDateKey,
-  isIntroDismissed,
   loadBuckets,
   loadCalibration,
   loadDays,
@@ -71,6 +71,24 @@ function getInitialTheme(): ThemeMode {
   return 'light';
 }
 
+function hasPriorUserHistory(
+  days: Record<string, DaySummary>,
+  events: AwarenessEvent[],
+  notes: NoteEntry[]
+): boolean {
+  const todayKey = getLocalDateKey();
+  for (const [key, d] of Object.entries(days)) {
+    const tracked = d.calmSeconds + d.standingSeconds + d.sittingSeconds;
+    if (key < todayKey && (tracked > 0 || d.urgesRedirected > 0 || d.graceRecoveries > 0)) {
+      return true;
+    }
+    if (tracked >= 60 || d.urgesRedirected > 0 || d.graceRecoveries > 0) {
+      return true;
+    }
+  }
+  return events.length > 0 || notes.length > 0;
+}
+
 export function App() {
   const [theme, setTheme] = useState<ThemeMode>(getInitialTheme);
   const [activeTab, setActiveTab] = useState<TabId>('today');
@@ -82,7 +100,12 @@ export function App() {
   const [events, setEvents] = useState<AwarenessEvent[]>(loadEvents);
   const [notes, setNotes] = useState<NoteEntry[]>(loadNotes);
   const [dismissedSummaryDate, setDismissedSummaryDate] = useState<string>(loadDismissedSummaryDate);
-  const [introDismissed, setIntroDismissedState] = useState<boolean>(isIntroDismissed);
+  const [introDismissed, setIntroDismissedState] = useState<boolean>(() => {
+    const pref = getIntroPreference();
+    if (pref === 'dismissed') return true;
+    if (pref === 'shown') return false;
+    return hasPriorUserHistory(days, events, notes);
+  });
   const [pipActive, setPipActive] = useState(false);
   const [pipWindowRef, setPipWindowRef] = useState<Window | null>(null);
   const [falseAlarmTimestamps, setFalseAlarmTimestamps] = useState<number[]>([]);
@@ -679,6 +702,9 @@ export function App() {
       if (payload.theme === 'light' || payload.theme === 'dark') {
         setTheme(payload.theme);
       }
+      if (getIntroPreference() === null && hasPriorUserHistory(merged.days, merged.events, merged.notes)) {
+        setIntroDismissedState(true);
+      }
 
       session.showWhisper(
         merged.addedDays > 0
@@ -937,7 +963,7 @@ export function App() {
             availableCameras={session.availableCameras}
             cameraAngleWarning={session.cameraAngleWarning}
             morningStory={morningStory}
-            showIntro={!introDismissed}
+            showIntro={!introDismissed && (!morningStory || getIntroPreference() === 'shown')}
             todayNotesCount={notes.filter((n) => n.dateKey === todayKey).length}
             onDismissIntro={() => {
               setIntroDismissedState(true);

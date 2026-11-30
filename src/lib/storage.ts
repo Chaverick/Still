@@ -737,21 +737,24 @@ export function markMigratedFromStill(): void {
 
 const INTRO_DISMISSED_KEY = 'still:intro-dismissed:v1';
 
-export function isIntroDismissed(): boolean {
+export function getIntroPreference(): 'dismissed' | 'shown' | null {
   try {
-    return localStorage.getItem(INTRO_DISMISSED_KEY) === '1';
+    const val = localStorage.getItem(INTRO_DISMISSED_KEY);
+    if (val === '1') return 'dismissed';
+    if (val === '0') return 'shown';
+    return null;
   } catch {
-    return false;
+    return null;
   }
+}
+
+export function isIntroDismissed(): boolean {
+  return getIntroPreference() === 'dismissed';
 }
 
 export function setIntroDismissed(dismissed: boolean): void {
   try {
-    if (dismissed) {
-      localStorage.setItem(INTRO_DISMISSED_KEY, '1');
-    } else {
-      localStorage.removeItem(INTRO_DISMISSED_KEY);
-    }
+    localStorage.setItem(INTRO_DISMISSED_KEY, dismissed ? '1' : '0');
   } catch {
     // ignore
   }
