@@ -5,3 +5,4 @@ dist/
 *.local
 .wrangler/
 __pycache__/
+tests/e2e/output/
