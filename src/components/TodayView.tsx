@@ -862,7 +862,15 @@ export function TodayView({
 
       <div className="today-quiet-foot">
         <span className="today-quiet-note">
-          100% on-device · Zero video saved
+          100% on-device · Zero video saved ·{' '}
+          <a
+            href="https://github.com/Chaverick/Still"
+            target="_blank"
+            rel="noopener noreferrer"
+            className="text-link-btn"
+          >
+            GitHub ↗
+          </a>
         </span>
         <button
           type="button"
