@@ -436,7 +436,7 @@ async function main() {
             `width:${width}px`,
             `height:${height}px`,
             `border:2.5px solid ${color}`,
-            'border-radius:14px',
+            `border-radius:${item.radius ?? 14}px`,
             `background:${glowBg}`,
             `box-shadow:0 0 0 4px ${item.tone === 'sage' ? 'rgba(47,102,68,0.16)' : 'rgba(200,90,46,0.18)'}, 0 6px 20px rgba(0,0,0,0.08)`,
           ].join(';');
@@ -613,11 +613,12 @@ async function main() {
         const spotlights = [];
         if (snap.pauseOpen) {
           spotlights.push({
-            selector: '.pause-card, [role="dialog"] > div',
+            selector: '.sheet-card',
             tone: 'warm',
             label: 'Stage 2 · Gentle Pause without shame',
             labelPos: 'top',
-            pad: 4,
+            pad: 6,
+            radius: 28,
           });
         } else if (snap.stage1Banner) {
           spotlights.push({
