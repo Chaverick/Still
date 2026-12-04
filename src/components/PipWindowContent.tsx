@@ -202,7 +202,23 @@ export function PipWindowContent({
           </span>
         </div>
         <div className="pip-top-actions">
-          {!stage2AlertOpen && !pacerOpen && (
+          {!isRunning && !stage2AlertOpen && !pacerOpen && (
+            <button
+              type="button"
+              className="btn btn-primary btn-xs pip-top-begin-btn"
+              disabled={status === 'requesting-camera' || status === 'loading-models' || status === 'choosing-camera'}
+              onClick={onStart}
+            >
+              {status === 'requesting-camera'
+                ? 'Starting…'
+                : status === 'loading-models'
+                  ? 'Loading…'
+                  : status === 'choosing-camera'
+                    ? 'Camera…'
+                    : 'Begin'}
+            </button>
+          )}
+          {isRunning && !stage2AlertOpen && !pacerOpen && (
             <button
               type="button"
               className="text-link-btn text-link-btn--muted pip-tab-btn"
