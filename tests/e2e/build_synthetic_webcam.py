@@ -24,7 +24,7 @@ OUT = ROOT / "output"
 OUT.mkdir(parents=True, exist_ok=True)
 
 FPS = 15
-DURATION_SEC = 36.0
+DURATION_SEC = 47.0
 TOTAL_FRAMES = int(FPS * DURATION_SEC)
 
 W_HD, H_HD = 720, 540
