@@ -2853,9 +2853,12 @@ input[type='range'] {
 }
 
 .rhythm-bar-track {
+  display: block;
+  width: 100%;
+  max-width: none;
   height: 7px;
   border-radius: var(--radius-pill);
-  background: var(--bg-subtle);
+  background: color-mix(in srgb, var(--ink) 9%, transparent);
   overflow: hidden;
 }
 
