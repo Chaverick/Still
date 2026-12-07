@@ -464,7 +464,10 @@ export class LocalVisionEngine {
    * Samples a lighting-resistant 16x12 background-horizon gradient fingerprint every ~1.5s
    * so Sit vs. Stand detection works cleanly even when a webcam rises with a standing desk.
    */
-  private sampleBackgroundHash(video: HTMLVideoElement, nowMs: number): number[] | null {
+  private sampleBackgroundHash(
+    video: HTMLVideoElement | ImageBitmap,
+    nowMs: number
+  ): number[] | null {
     if (nowMs - this.lastBgSampleMs < 1500 && this.lastBgHash) {
       return this.lastBgHash;
     }
@@ -483,12 +486,15 @@ export class LocalVisionEngine {
   }
 
   detectFrame(
-    video: HTMLVideoElement,
+    video: HTMLVideoElement | ImageBitmap,
     options: DetectOptions,
     nowMs: number = performance.now()
   ): FrameGeometry | null {
     if (!this.faceLandmarker || !this.handLandmarker) return null;
-    if (video.readyState < 2 || video.videoWidth === 0 || video.videoHeight === 0) {
+    const isVideoEl = typeof HTMLVideoElement !== 'undefined' && video instanceof HTMLVideoElement;
+    const srcW = isVideoEl ? video.videoWidth : video.width;
+    const srcH = isVideoEl ? video.videoHeight : video.height;
+    if ((isVideoEl && video.readyState < 2) || srcW === 0 || srcH === 0) {
       return null;
     }
 
@@ -496,7 +502,7 @@ export class LocalVisionEngine {
     this.lastVideoTs = ts;
     this.frameCounter += 1;
 
-    const aspect = video.videoWidth / video.videoHeight;
+    const aspect = srcW / srcH;
 
     let faceResult;
     let handResult;
@@ -1069,8 +1075,8 @@ export class LocalVisionEngine {
     );
 
     return {
-      videoWidth: video.videoWidth,
-      videoHeight: video.videoHeight,
+      videoWidth: srcW,
+      videoHeight: srcH,
       facePresent: activeFace !== null,
       usingOcclusionCache,
       sideAngle: Boolean(activeFace?.sideAngle),

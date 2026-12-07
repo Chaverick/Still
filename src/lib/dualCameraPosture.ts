@@ -9,10 +9,13 @@ export interface SecondaryCameraSample {
  * don't look like raising or lowering a standing desk.
  */
 export function computeLightingResistantEdgeHash(
-  video: HTMLVideoElement,
+  source: HTMLVideoElement | ImageBitmap,
   scratchCanvas: HTMLCanvasElement
 ): SecondaryCameraSample | null {
-  if (video.readyState < 2 || video.videoWidth === 0 || video.videoHeight === 0) {
+  const isVideo = typeof HTMLVideoElement !== 'undefined' && source instanceof HTMLVideoElement;
+  const w = isVideo ? source.videoWidth : source.width;
+  const h = isVideo ? source.videoHeight : source.height;
+  if ((isVideo && source.readyState < 2) || w === 0 || h === 0) {
     return null;
   }
 
@@ -26,7 +29,7 @@ export function computeLightingResistantEdgeHash(
     const ctx = scratchCanvas.getContext('2d', { willReadFrequently: true });
     if (!ctx) return null;
 
-    ctx.drawImage(video, 0, 0, W, H);
+    ctx.drawImage(source, 0, 0, W, H);
     const data = ctx.getImageData(0, 0, W, H).data;
 
     const lum = new Float32Array(W * H);

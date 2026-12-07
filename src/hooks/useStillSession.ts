@@ -175,6 +175,13 @@ export function useStillSession({
   const lastHandInZoneMsRef = useRef(0);
   const lastVideoTimeRef = useRef(-1);
   const lastFrameAdvanceMsRef = useRef(0);
+  const lastVideoElAdvanceMsRef = useRef(0);
+  const bgImageCaptureRef = useRef<{
+    track: MediaStreamTrack;
+    capture: { grabFrame: () => Promise<ImageBitmap> };
+  } | null>(null);
+  const bgGrabInFlightRef = useRef(false);
+  const bgBitmapRef = useRef<ImageBitmap | null>(null);
   const detectCountRef = useRef(0);
   const dwellRef = useRef(0);
   const stage1FiredRef = useRef(false);
@@ -301,6 +308,16 @@ export function useStillSession({
       }
       rvfcRef.current = null;
     }
+    bgImageCaptureRef.current = null;
+    bgGrabInFlightRef.current = false;
+    if (bgBitmapRef.current) {
+      try {
+        bgBitmapRef.current.close();
+      } catch {
+        // ignore
+      }
+      bgBitmapRef.current = null;
+    }
     if (streamRef.current) {
       for (const track of streamRef.current.getTracks()) {
         try {
@@ -405,15 +422,103 @@ export function useStillSession({
       video.play().catch(() => {});
     }
 
+    let frameSource: HTMLVideoElement | ImageBitmap = video;
+    let ownsBitmap = false;
+
     if (video.currentTime !== lastVideoTimeRef.current) {
       lastVideoTimeRef.current = video.currentTime;
+      lastVideoElAdvanceMsRef.current = now;
       lastFrameAdvanceMsRef.current = now;
+      if (bgBitmapRef.current) {
+        try {
+          bgBitmapRef.current.close();
+        } catch {
+          // ignore
+        }
+        bgBitmapRef.current = null;
+      }
+    } else if (
+      track &&
+      (document.visibilityState === 'hidden' ||
+        (lastVideoElAdvanceMsRef.current > 0 && now - lastVideoElAdvanceMsRef.current >= 300))
+    ) {
+      // Chrome pauses <video> paint advancement when the tab is hidden or covered by another Chrome window
+      // without Picture-in-Picture open. Pull live frames directly from the active camera track via ImageCapture.
+      const ImageCaptureCtor = (
+        window as unknown as {
+          ImageCapture?: new (t: MediaStreamTrack) => { grabFrame: () => Promise<ImageBitmap> };
+        }
+      ).ImageCapture;
+
+      const scheduleBgGrab = () => {
+        if (bgGrabInFlightRef.current || !ImageCaptureCtor || track.readyState !== 'live') return;
+        try {
+          if (!bgImageCaptureRef.current || bgImageCaptureRef.current.track !== track) {
+            bgImageCaptureRef.current = { track, capture: new ImageCaptureCtor(track) };
+          }
+          bgGrabInFlightRef.current = true;
+          bgImageCaptureRef.current.capture
+            .grabFrame()
+            .then((bmp) => {
+              if (!runningRef.current || !cameraOnRef.current) {
+                bmp.close();
+                return;
+              }
+              if (bgBitmapRef.current) {
+                try {
+                  bgBitmapRef.current.close();
+                } catch {
+                  // ignore
+                }
+              }
+              bgBitmapRef.current = bmp;
+            })
+            .catch(() => {
+              // ignore transient grab failures while track switches or recovers
+            })
+            .finally(() => {
+              bgGrabInFlightRef.current = false;
+            });
+        } catch {
+          bgGrabInFlightRef.current = false;
+        }
+      };
+
+      if (bgBitmapRef.current) {
+        frameSource = bgBitmapRef.current;
+        bgBitmapRef.current = null;
+        ownsBitmap = true;
+        lastFrameAdvanceMsRef.current = now;
+        scheduleBgGrab();
+      } else {
+        scheduleBgGrab();
+        if (
+          lastFrameAdvanceMsRef.current > 0 &&
+          now - lastFrameAdvanceMsRef.current > CAMERA_STALL_MS
+        ) {
+          setDiagnostics((d) => ({
+            ...d,
+            fps: 0,
+            cameraState: 'live',
+            cameraStalled: true,
+          }));
+        }
+        return;
+      }
     }
+
     const cameraStalled =
       lastFrameAdvanceMsRef.current > 0 &&
       now - lastFrameAdvanceMsRef.current > CAMERA_STALL_MS;
 
     if (cameraStalled) {
+      if (ownsBitmap && frameSource instanceof ImageBitmap) {
+        try {
+          frameSource.close();
+        } catch {
+          // ignore
+        }
+      }
       setDiagnostics((d) => ({
         ...d,
         fps: 0,
@@ -423,16 +528,27 @@ export function useStillSession({
       return;
     }
 
-    const frame = engine.detectFrame(
-      video,
-      {
-        zoneScale: s.zoneScale,
-        activeZones: s.activeZones,
-        pinchFilterEnabled: s.pinchFilterEnabled,
-        smartFalseAlarmGuard: s.smartFalseAlarmGuard,
-      },
-      now
-    );
+    let frame: FrameGeometry | null = null;
+    try {
+      frame = engine.detectFrame(
+        frameSource,
+        {
+          zoneScale: s.zoneScale,
+          activeZones: s.activeZones,
+          pinchFilterEnabled: s.pinchFilterEnabled,
+          smartFalseAlarmGuard: s.smartFalseAlarmGuard,
+        },
+        now
+      );
+    } finally {
+      if (ownsBitmap && frameSource instanceof ImageBitmap) {
+        try {
+          frameSource.close();
+        } catch {
+          // ignore
+        }
+      }
+    }
 
     if (!frame) return;
 
@@ -749,8 +865,57 @@ export function useStillSession({
     rafRef.current = requestAnimationFrame(runLoop);
   }, [stepDetection]);
 
+  // Always-on Web Worker heartbeat so detection keeps running (~4 FPS) even when the
+  // mini-window is closed and another Chrome window or tab covers this page.
   useEffect(() => {
-    if (status !== 'running' || !pipActive) return;
+    if (status !== 'running' || !cameraOn) return;
+
+    const tick = () => {
+      const v = videoRef.current;
+      if (v && v.paused && runningRef.current) {
+        v.play().catch(() => {});
+      }
+      stepDetection();
+    };
+
+    let worker: Worker | null = null;
+    let blobUrl: string | null = null;
+    let fallbackInterval: number | null = null;
+
+    try {
+      const code = `const id = setInterval(() => self.postMessage(0), ${TARGET_INTERVAL_MS}); self.onmessage = () => clearInterval(id);`;
+      blobUrl = URL.createObjectURL(new Blob([code], { type: 'application/javascript' }));
+      worker = new Worker(blobUrl);
+      worker.onmessage = tick;
+      worker.onerror = () => {
+        if (fallbackInterval === null) {
+          fallbackInterval = window.setInterval(tick, TARGET_INTERVAL_MS);
+        }
+      };
+    } catch {
+      fallbackInterval = window.setInterval(tick, TARGET_INTERVAL_MS);
+    }
+
+    return () => {
+      if (worker) {
+        try {
+          worker.terminate();
+        } catch {
+          // ignore
+        }
+      }
+      if (blobUrl) {
+        URL.revokeObjectURL(blobUrl);
+      }
+      if (fallbackInterval !== null) {
+        window.clearInterval(fallbackInterval);
+      }
+    };
+  }, [status, cameraOn, stepDetection]);
+
+  // Resume video immediately across mini-window open/close transitions and boost rAF while PiP is open
+  useEffect(() => {
+    if (status !== 'running' || !cameraOn) return;
 
     const resumeCam = () => {
       const v = videoRef.current;
@@ -763,7 +928,7 @@ export function useStillSession({
     const t2 = window.setTimeout(resumeCam, 400);
 
     let pipRafId: number | null = null;
-    if (pipWindow && !pipWindow.closed) {
+    if (pipActive && pipWindow && !pipWindow.closed) {
       const tickPipRaf = () => {
         if (!runningRef.current || pipWindow.closed) return;
         stepDetection();
@@ -772,20 +937,14 @@ export function useStillSession({
       pipRafId = pipWindow.requestAnimationFrame(tickPipRaf);
     }
 
-    const id = window.setInterval(() => {
-      resumeCam();
-      stepDetection();
-    }, TARGET_INTERVAL_MS);
-
     return () => {
       window.clearTimeout(t1);
       window.clearTimeout(t2);
-      window.clearInterval(id);
       if (pipRafId !== null && pipWindow && !pipWindow.closed) {
         pipWindow.cancelAnimationFrame(pipRafId);
       }
     };
-  }, [status, pipActive, pipWindow, stepDetection]);
+  }, [status, cameraOn, pipActive, pipWindow, stepDetection]);
 
   const startSession = useCallback(
     async (overrideCameraId?: string) => {
@@ -1024,7 +1183,9 @@ export function useStillSession({
           setDiagnostics((d) => ({ ...d, cameraState: 'muted', cameraStalled: true, fps: 0 }));
         };
         videoTrack.onunmute = () => {
-          lastFrameAdvanceMsRef.current = performance.now();
+          const nowMs = performance.now();
+          lastVideoElAdvanceMsRef.current = nowMs;
+          lastFrameAdvanceMsRef.current = nowMs;
           setDiagnostics((d) => ({ ...d, cameraState: 'live', cameraStalled: false }));
         };
         videoTrack.onended = () => {
@@ -1050,7 +1211,9 @@ export function useStillSession({
       setCameraOn(true);
       lastDetectMsRef.current = 0;
       lastVideoTimeRef.current = -1;
-      lastFrameAdvanceMsRef.current = performance.now();
+      const startNow = performance.now();
+      lastVideoElAdvanceMsRef.current = startNow;
+      lastFrameAdvanceMsRef.current = startNow;
       detectCountRef.current = 0;
       lastFaceSeenMsRef.current = Date.now();
       awaySinceMsRef.current = null;
@@ -1121,7 +1284,9 @@ export function useStillSession({
       if (video && typeof video.requestVideoFrameCallback === 'function') {
         const onVideoFrame = () => {
           if (!runningRef.current || !cameraOnRef.current) return;
-          lastFrameAdvanceMsRef.current = performance.now();
+          const nowMs = performance.now();
+          lastVideoElAdvanceMsRef.current = nowMs;
+          lastFrameAdvanceMsRef.current = nowMs;
           stepDetection();
           rvfcRef.current = video.requestVideoFrameCallback?.(onVideoFrame) ?? null;
         };
@@ -1191,7 +1356,6 @@ export function useStillSession({
     if (status !== 'running') return;
     const interval = window.setInterval(() => {
       if (pauseSheetOpenRef.current || !cameraOnRef.current) return;
-      if (document.visibilityState !== 'visible' && !pipActiveRef.current) return;
       const sinceFace = Date.now() - lastFaceSeenMsRef.current;
       if (sinceFace <= AWAY_PAUSE_CALM_MS) {
         const cur = rhythmRef.current;
@@ -1223,7 +1387,8 @@ export function useStillSession({
         hiddenAtMsRef.current = null;
         if (hiddenAt && !pipActiveRef.current && cameraOnRef.current) {
           const awayMs = Date.now() - hiddenAt;
-          if (awayMs >= WELCOME_BACK_THRESHOLD_MS) {
+          const sinceFaceMs = Date.now() - lastFaceSeenMsRef.current;
+          if (awayMs >= WELCOME_BACK_THRESHOLD_MS && sinceFaceMs >= WELCOME_BACK_THRESHOLD_MS) {
             triggerWelcomeBackToast({
               awayMinutes: Math.max(5, Math.round(awayMs / 60_000)),
               reason: 'tab-returned',
