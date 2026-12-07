@@ -1,4 +1,4 @@
-const SHELL_CACHE = 'still-shell-v19';
+const SHELL_CACHE = 'still-shell-v20';
 const MODEL_CACHE = 'still-models-v1';
 
 const SHELL_ASSETS = [
@@ -113,7 +113,11 @@ self.addEventListener('fetch', (event) => {
         const cache = await caches.open(SHELL_CACHE);
         try {
           const response = await fetch(request);
-          if (response && response.ok) {
+          const scopePath = new URL(self.registration.scope).pathname;
+          const isAppShellNav =
+            url.pathname === scopePath ||
+            url.pathname === `${scopePath}index.html`;
+          if (response && response.ok && isAppShellNav) {
             cache.put('./index.html', response.clone());
           }
           return response;
