@@ -48,6 +48,7 @@ export interface WhisperToast {
 }
 
 export interface RhythmTickSample {
+  elapsedSec?: number;
   postureState: PostureState;
   trackPosture: boolean;
   restlessnessScore: number;
@@ -188,6 +189,7 @@ export function useStillSession({
   const stage1StartedAtRef = useRef(0);
   const stage1ClearedAtRef = useRef<number | null>(null);
   const lastFaceSeenMsRef = useRef<number>(Date.now());
+  const lastRhythmTickMsRef = useRef<number>(0);
   const awaySinceMsRef = useRef<number | null>(null);
   const hiddenAtMsRef = useRef<number | null>(null);
   const fpsSamplesRef = useRef<number[]>([]);
@@ -347,6 +349,7 @@ export function useStillSession({
   const stopSession = useCallback(() => {
     runningRef.current = false;
     cameraOnRef.current = false;
+    lastRhythmTickMsRef.current = 0;
     if (rafRef.current !== null) {
       cancelAnimationFrame(rafRef.current);
       rafRef.current = null;
@@ -865,7 +868,46 @@ export function useStillSession({
     rafRef.current = requestAnimationFrame(runLoop);
   }, [stepDetection]);
 
-  // Always-on Web Worker heartbeat so detection keeps running (~4 FPS) even when the
+  // Wall-clock rhythm-second flusher driven by both the unthrottled Web Worker heartbeat and
+  // the 1-second backup timer so Chrome background-tab timer throttling never drops recorded minutes.
+  const flushRhythmSeconds = useCallback(() => {
+    const wallNow = Date.now();
+    if (!runningRef.current || !cameraOnRef.current || pauseSheetOpenRef.current) {
+      lastRhythmTickMsRef.current = wallNow;
+      return;
+    }
+    const sinceFace = wallNow - lastFaceSeenMsRef.current;
+    if (sinceFace > AWAY_PAUSE_CALM_MS) {
+      lastRhythmTickMsRef.current = wallNow;
+      return;
+    }
+    if (lastRhythmTickMsRef.current === 0) {
+      lastRhythmTickMsRef.current = wallNow;
+      return;
+    }
+    const elapsedMs = wallNow - lastRhythmTickMsRef.current;
+    if (elapsedMs < 1000) return;
+
+    const wholeSec = Math.floor(elapsedMs / 1000);
+    const deltaSec = Math.min(5, wholeSec);
+    lastRhythmTickMsRef.current =
+      wholeSec > 5 ? wallNow : lastRhythmTickMsRef.current + wholeSec * 1000;
+
+    const cur = rhythmRef.current;
+    const s = settingsRef.current;
+    const talkingOrMeeting = cur.isSpeaking || inMeetingModeRef.current;
+    onRhythmSecondRef.current({
+      elapsedSec: deltaSec,
+      postureState: cur.postureState,
+      trackPosture: s.workContext === 'desk' && s.sitStandGuidanceEnabled,
+      restlessnessScore: cur.restlessnessScore,
+      isRestless: !talkingOrMeeting && cur.restlessnessScore >= s.restlessnessThreshold,
+      isForwardLean: cur.forwardLeanPct >= 14,
+      shoulderGuardPct: cur.shoulderGuardPct,
+    });
+  }, []);
+
+  // Always-on Web Worker heartbeat so detection and time recording keep running (~4 FPS) even when the
   // mini-window is closed and another Chrome window or tab covers this page.
   useEffect(() => {
     if (status !== 'running' || !cameraOn) return;
@@ -876,6 +918,7 @@ export function useStillSession({
         v.play().catch(() => {});
       }
       stepDetection();
+      flushRhythmSeconds();
     };
 
     let worker: Worker | null = null;
@@ -911,7 +954,7 @@ export function useStillSession({
         window.clearInterval(fallbackInterval);
       }
     };
-  }, [status, cameraOn, stepDetection]);
+  }, [status, cameraOn, stepDetection, flushRhythmSeconds]);
 
   // Resume video immediately across mini-window open/close transitions and boost rAF while PiP is open
   useEffect(() => {
@@ -1216,6 +1259,7 @@ export function useStillSession({
       lastFrameAdvanceMsRef.current = startNow;
       detectCountRef.current = 0;
       lastFaceSeenMsRef.current = Date.now();
+      lastRhythmTickMsRef.current = Date.now();
       awaySinceMsRef.current = null;
       fpsSamplesRef.current = [];
       processorRef.current?.resetSession(calibrationRef.current);
@@ -1351,28 +1395,12 @@ export function useStillSession({
     [startSession, stopSession]
   );
 
-  // 1-second tick for cumulative calm time, sitting/standing time, restlessness & forward-lean seconds
+  // 1-second backup tick (shares wall-clock anchor with the Web Worker heartbeat so zero seconds are lost or double-counted)
   useEffect(() => {
     if (status !== 'running') return;
-    const interval = window.setInterval(() => {
-      if (pauseSheetOpenRef.current || !cameraOnRef.current) return;
-      const sinceFace = Date.now() - lastFaceSeenMsRef.current;
-      if (sinceFace <= AWAY_PAUSE_CALM_MS) {
-        const cur = rhythmRef.current;
-        const s = settingsRef.current;
-        const talkingOrMeeting = cur.isSpeaking || inMeetingModeRef.current;
-        onRhythmSecondRef.current({
-          postureState: cur.postureState,
-          trackPosture: s.workContext === 'desk' && s.sitStandGuidanceEnabled,
-          restlessnessScore: cur.restlessnessScore,
-          isRestless: !talkingOrMeeting && cur.restlessnessScore >= s.restlessnessThreshold,
-          isForwardLean: cur.forwardLeanPct >= 14,
-          shoulderGuardPct: cur.shoulderGuardPct,
-        });
-      }
-    }, 1000);
+    const interval = window.setInterval(flushRhythmSeconds, 1000);
     return () => window.clearInterval(interval);
-  }, [status]);
+  }, [status, flushRhythmSeconds]);
 
   // Visibility change handler for non-blocking 20-second Welcome Back whisper
   useEffect(() => {

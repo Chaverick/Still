@@ -196,29 +196,30 @@ export function App() {
   // 1-second silent rhythm tick -> updates DaySummary & current 5-minute bucket
   const handleRhythmSecond = useCallback(
     (sample: RhythmTickSample) => {
+      const sec = Math.max(1, Math.min(5, Math.round(sample.elapsedSec ?? 1)));
       updateTodaySummary((cur) => ({
         ...cur,
-        calmSeconds: cur.calmSeconds + 1,
+        calmSeconds: cur.calmSeconds + sec,
         sittingSeconds:
-          cur.sittingSeconds + (sample.trackPosture && sample.postureState === 'sitting' ? 1 : 0),
+          cur.sittingSeconds + (sample.trackPosture && sample.postureState === 'sitting' ? sec : 0),
         standingSeconds:
-          cur.standingSeconds + (sample.trackPosture && sample.postureState === 'standing' ? 1 : 0),
-        restlessSeconds: cur.restlessSeconds + (sample.isRestless ? 1 : 0),
-        forwardLeanSeconds: cur.forwardLeanSeconds + (sample.isForwardLean ? 1 : 0),
+          cur.standingSeconds + (sample.trackPosture && sample.postureState === 'standing' ? sec : 0),
+        restlessSeconds: cur.restlessSeconds + (sample.isRestless ? sec : 0),
+        forwardLeanSeconds: cur.forwardLeanSeconds + (sample.isForwardLean ? sec : 0),
       }));
 
       updateCurrentBucket((b) => ({
         ...b,
-        activeSeconds: b.activeSeconds + 1,
+        activeSeconds: b.activeSeconds + sec,
         sittingSeconds:
-          b.sittingSeconds + (sample.trackPosture && sample.postureState === 'sitting' ? 1 : 0),
+          b.sittingSeconds + (sample.trackPosture && sample.postureState === 'sitting' ? sec : 0),
         standingSeconds:
-          b.standingSeconds + (sample.trackPosture && sample.postureState === 'standing' ? 1 : 0),
-        restlessnessSum: b.restlessnessSum + sample.restlessnessScore,
-        restlessnessSamples: b.restlessnessSamples + 1,
+          b.standingSeconds + (sample.trackPosture && sample.postureState === 'standing' ? sec : 0),
+        restlessnessSum: b.restlessnessSum + sample.restlessnessScore * sec,
+        restlessnessSamples: b.restlessnessSamples + sec,
         peakRestlessness: Math.max(b.peakRestlessness, sample.restlessnessScore),
-        forwardLeanSeconds: b.forwardLeanSeconds + (sample.isForwardLean ? 1 : 0),
-        shoulderTensionSum: b.shoulderTensionSum + sample.shoulderGuardPct,
+        forwardLeanSeconds: b.forwardLeanSeconds + (sample.isForwardLean ? sec : 0),
+        shoulderTensionSum: b.shoulderTensionSum + sample.shoulderGuardPct * sec,
       }));
     },
     [updateCurrentBucket, updateTodaySummary]
