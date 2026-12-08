@@ -980,7 +980,18 @@ export function App() {
       </header>
 
       {/* Main Centered Editorial Column */}
-      <main className="main-column">
+      <main
+        className="main-column"
+        data-feedback-region={
+          activeTab === 'today'
+            ? 'Today View'
+            : activeTab === 'patterns'
+              ? 'Patterns View'
+              : activeTab === 'calm'
+                ? 'What Works View'
+                : 'Settings View'
+        }
+      >
         {activeTab === 'today' && (
           <TodayView
             status={session.status}
