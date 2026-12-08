@@ -23,6 +23,7 @@ import type {
   StillSettings,
   VisionDiagnostics,
 } from '../types';
+import { CameraAngleMiniPreview } from './CameraAngleMiniPreview';
 import { CyclicSighPacer } from './CyclicSighPacer';
 import { MorningSummaryCard } from './MorningSummaryCard';
 import { TypewriterHeadline } from './TypewriterHeadline';
@@ -126,6 +127,7 @@ export function TodayView({
   const [noteDraft, setNoteDraft] = useState('');
   const [noteTags, setNoteTags] = useState<string[]>([]);
   const [noteFocused, setNoteFocused] = useState(false);
+  const [anglePreviewOpen, setAnglePreviewOpen] = useState(false);
 
   const toggleNoteTag = (tag: string) => {
     setNoteTags((prev) =>
@@ -323,28 +325,59 @@ export function TodayView({
 
       {/* Contextual: Non-blocking Camera-Angle Tip (tracking & brow alerts keep running normally) */}
       {isRunning && cameraAngleWarning && (
-        <section className="nudge-card" role="status" aria-live="polite" aria-label="Camera angle tip">
+        <section
+          className="nudge-card nudge-card--interactive"
+          role="status"
+          aria-live="polite"
+          aria-label="Camera angle tip"
+          onClick={() => setAnglePreviewOpen((v) => !v)}
+        >
           <div className="welcome-header">
             <span className="section-label">Camera angle tip · still watching</span>
+            <button
+              type="button"
+              id="btn-toggle-angle-preview"
+              className="text-link-btn"
+              aria-expanded={anglePreviewOpen}
+              onClick={(e) => {
+                e.stopPropagation();
+                setAnglePreviewOpen((v) => !v);
+              }}
+            >
+              {anglePreviewOpen ? 'Hide outline ▲' : 'Check outline view ▾'}
+            </button>
           </div>
           <p className="nudge-copy">
             <strong>{cameraAngleWarning.label}</strong> — tracking and alerts are still active,
             though a steep angle can occasionally cause false alarms. Adjust if needed, or save this
             as your normal desk view.
           </p>
+          {anglePreviewOpen && (
+            <CameraAngleMiniPreview
+              frameGeometry={frameGeometry}
+              warningReason={cameraAngleWarning.reason}
+            />
+          )}
           <div className="welcome-actions">
             <button
               type="button"
               id="btn-ack-camera-angle"
               className="btn btn-subtle btn-sm"
-              onClick={onAcknowledgeCameraAngle}
+              onClick={(e) => {
+                e.stopPropagation();
+                setAnglePreviewOpen(false);
+                onAcknowledgeCameraAngle();
+              }}
             >
               My camera is fine
             </button>
             <button
               type="button"
               className="btn btn-ghost btn-sm"
-              onClick={onOpenCameraSetup}
+              onClick={(e) => {
+                e.stopPropagation();
+                onOpenCameraSetup();
+              }}
             >
               Switch camera
             </button>
