@@ -714,6 +714,14 @@ export function TodayView({
                   {rhythm.dualCameraActive && (
                     <span className="rhythm-quiet-tag">2 cameras</span>
                   )}
+                  {isRunning && rhythm.autoSitStandReady && (
+                    <span
+                      className="rhythm-quiet-tag"
+                      title="Hands-free Sit/Stand switching is active for this camera"
+                    >
+                      Auto
+                    </span>
+                  )}
                 </div>
                 <p className="rhythm-band-sub">
                   {!isRunning ? (

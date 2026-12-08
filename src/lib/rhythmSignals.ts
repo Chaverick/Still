@@ -1,5 +1,6 @@
 import type {
   CalmingTechniqueId,
+  CameraPostureBank,
   FaceTouchRegion,
   FrameGeometry,
   LiveRhythmState,
@@ -9,19 +10,25 @@ import type {
   ReliefMoveKind,
   StillSettings,
 } from '../types';
-import type { SecondaryCameraSample } from './dualCameraPosture';
+import {
+  BG_SIGNATURE_LEN,
+  bgSignatureDistance,
+  estimateVerticalBgShift,
+  type SecondaryCameraSample,
+} from './dualCameraPosture';
 import { loadPostureStretch, savePostureStretch } from './storage';
 
 export interface RhythmStepCallbacks {
   onFaceTouch: (region: FaceTouchRegion) => void;
   onReliefMove: (kind: ReliefMoveKind) => void;
-  onPostureAutoSwitched: (next: PostureState) => void;
+  onPostureAutoSwitched: (next: PostureState, prev: PostureState) => void;
   onLearnPostureCalibration: (patch: Partial<PostureCalibration>) => void;
 }
 
 export interface RhythmStepContext {
   secondaryCam: SecondaryCameraSample | null;
   dualCameraActive: boolean;
+  primaryCameraLabel: string;
   secondaryCameraLabel: string;
   inMeetingMode: boolean;
 }
@@ -46,28 +53,95 @@ const RELIEF_COOLDOWN_MS = 7500;
 // Talking grace window (camera-only lip articulation, resets briskly after speaking)
 const VISUAL_ONLY_SPEAK_GRACE_MS = 5_500;
 
-// Dual-camera sit/stand confirmation guardrails ("don't do it too much")
-const POSTURE_CANDIDATE_CONFIRM_MS = 5200; // must hold new posture steadily for ~5.2s
+// Hands-free per-camera sit/stand detection guardrails
+const POSTURE_CANDIDATE_CONFIRM_MS = 4500; // must hold new posture steadily for ~4.5s
 const POSTURE_PROMPT_AUTO_DISMISS_MS = 22_000; // quietly disappears if ignored
-const POSTURE_COOLDOWN_AFTER_YES_MS = 5 * 60 * 1000; // 5m cooldown after confirming
-const POSTURE_COOLDOWN_AFTER_NO_MS = 10 * 60 * 1000; // 10m cooldown after saying "Still sitting/standing"
+const POSTURE_COOLDOWN_AFTER_AUTO_MS = 90_000; // 90s settle cooldown after an automatic switch
+const POSTURE_COOLDOWN_AFTER_MANUAL_MS = 45_000; // 45s settle after manual toggle
+const POSTURE_COOLDOWN_AFTER_NO_MS = 5 * 60 * 1000; // 5m cooldown after Undo / "Still sitting/standing"
+const PASSIVE_LIGHTING_REFRESH_MS = 12 * 60 * 1000; // gently adapt to daylight shifts every ~12m
+const MAX_BANK_SAMPLES = 6;
 
-function hashDistance(a: number[] | null | undefined, b: number[] | null | undefined): number {
-  if (!a || !b) return Infinity;
-  const len = Math.min(a.length, b.length);
-  if (len === 0) return Infinity;
-  let sum = 0;
-  for (let i = 0; i < len; i++) {
-    sum += Math.abs(a[i] - b[i]);
+function validSamples(list: number[][] | undefined): number[][] {
+  if (!Array.isArray(list)) return [];
+  return list.filter((s) => Array.isArray(s) && s.length === BG_SIGNATURE_LEN);
+}
+
+function addSampleToBank(
+  existing: number[][] | undefined,
+  sample: number[] | null | undefined,
+  minDiffToAppend = 0.08
+): number[][] {
+  const list = validSamples(existing);
+  if (!sample || sample.length !== BG_SIGNATURE_LEN) return list;
+
+  // Replace near-duplicate sample so the rolling bank stays diverse across lighting conditions
+  let closestIdx = -1;
+  let closestDist = Infinity;
+  for (let i = 0; i < list.length; i++) {
+    const d = bgSignatureDistance(list[i], sample);
+    if (d < closestDist) {
+      closestDist = d;
+      closestIdx = i;
+    }
   }
-  return sum / len;
+  if (closestIdx >= 0 && closestDist < minDiffToAppend) {
+    const next = [...list];
+    next[closestIdx] = sample;
+    return next;
+  }
+  const next = [...list, sample];
+  return next.length > MAX_BANK_SAMPLES ? next.slice(next.length - MAX_BANK_SAMPLES) : next;
+}
+
+function pruneConflictingSamples(
+  existing: number[][] | undefined,
+  rejectSample: number[] | null | undefined,
+  minKeepDist = 0.22
+): number[][] {
+  const list = validSamples(existing);
+  if (!rejectSample || rejectSample.length !== BG_SIGNATURE_LEN) return list;
+  return list.filter((s) => bgSignatureDistance(s, rejectSample) >= minKeepDist);
+}
+
+function minDistToBank(sample: number[] | null | undefined, bank: number[][]): { dist: number; closest: number[] | null } {
+  if (!sample || sample.length !== BG_SIGNATURE_LEN || bank.length === 0) {
+    return { dist: Infinity, closest: null };
+  }
+  let best = Infinity;
+  let closest: number[] | null = null;
+  for (const s of bank) {
+    const d = bgSignatureDistance(sample, s);
+    if (d < best) {
+      best = d;
+      closest = s;
+    }
+  }
+  return { dist: best, closest };
+}
+
+function clusterSeparation(sitBank: number[][], standBank: number[][]): number {
+  if (sitBank.length === 0 || standBank.length === 0) return 0;
+  let minSep = Infinity;
+  for (const a of sitBank) {
+    for (const b of standBank) {
+      const d = bgSignatureDistance(a, b);
+      if (d < minSep) minSep = d;
+    }
+  }
+  return Number.isFinite(minSep) ? minSep : 0;
+}
+
+function normalizeCamKey(label: string | undefined): string {
+  const cleaned = (label || '').trim();
+  return cleaned || 'default';
 }
 
 /**
  * Transforms 4-FPS FrameGeometry + optional SecondaryCameraSample into smooth, human-friendly live signals:
  * - Restlessness score (0-100) that pauses during talking/meetings & ignores smiles/open gestures
  * - Camera-only visual lip-motion talking detection (zero microphone ever accessed)
- * - Dual-Camera Sit vs. Stand Detection with rare, auto-learning confirmation prompts
+ * - Hands-Free Per-Camera Background Sit vs. Stand Detection (person-masked rolling bank + vertical desk shift)
  * - Silent neck/shoulder comfort-adjustment & face-touch logging (zero alerts)
  */
 export class RhythmSignalProcessor {
@@ -98,7 +172,7 @@ export class RhythmSignalProcessor {
   private suppressSpeakingUntilMs = 0;
   private lastLipTransitions = 0;
 
-  // Posture state & Dual-Camera confirmation prompt state
+  // Posture state & Per-Camera Auto-Learning state
   private postureState: PostureState = 'sitting';
   private postureSource: 'auto' | 'manual' = 'manual';
   private boutStartWallMs = Date.now();
@@ -106,15 +180,23 @@ export class RhythmSignalProcessor {
   private pendingCandidate: { candidate: PostureState; reason: string; sinceMs: number } | null = null;
   private pendingPrompt: PostureChangePrompt | null = null;
   private posturePromptCooldownUntilWallMs = 0;
+  private lastPassiveRefreshWallMs = 0;
+  private autoSitStandReady = false;
+  private lastAutoSwitchUndo: {
+    from: PostureState;
+    to: PostureState;
+    prevBoutStartWallMs: number;
+    switchedAtWallMs: number;
+  } | null = null;
 
-  // Anchor snapshots of the CURRENT posture so zero-calibration transitions & auto-learning work immediately
-  private currentAnchorFaceY: number | null = null;
+  // Anchor snapshots of the CURRENT posture so zero-calibration transitions & safe 1-click seeding work
   private currentAnchorBgHash: number[] | null = null;
   private currentAnchorSecHash: number[] | null = null;
-  private currentAnchorSecMassY: number | null = null;
+  private anchorCapturedAtWallMs = 0;
   private lastPrimaryFaceY: number | null = null;
   private lastPrimaryBgHash: number[] | null = null;
   private lastSecondarySample: SecondaryCameraSample | null = null;
+  private primaryCameraKey = 'default';
   private dualCameraActive = false;
   private secondaryCameraLabel = '';
 
@@ -179,94 +261,203 @@ export class RhythmSignalProcessor {
     }
   }
 
-  private captureCurrentAnchors(): void {
-    if (this.lastPrimaryFaceY !== null) {
-      this.currentAnchorFaceY = this.lastPrimaryFaceY;
-    }
+  private captureCurrentAnchors(nowWallMs: number = Date.now()): void {
     if (this.lastPrimaryBgHash) {
       this.currentAnchorBgHash = this.lastPrimaryBgHash;
     }
     if (this.lastSecondarySample) {
       this.currentAnchorSecHash = this.lastSecondarySample.edgeHash;
-      this.currentAnchorSecMassY = this.lastSecondarySample.upperMassY;
     }
+    this.anchorCapturedAtWallMs = nowWallMs;
   }
 
-  setPostureManual(
-    next: PostureState,
-    onLearn?: (patch: Partial<PostureCalibration>) => void,
-    nowWallMs: number = Date.now()
-  ): void {
-    const prev = this.postureState;
-    if (prev !== next) {
-      // Save pre-switch anchor for previous posture if available, and new posture anchor
-      if (onLearn && this.currentAnchorBgHash) {
-        const prevPatch: Partial<PostureCalibration> =
-          prev === 'sitting'
-            ? {
-                sitFaceY: this.currentAnchorFaceY,
-                sitBgHash: this.currentAnchorBgHash,
-                ...(this.currentAnchorSecHash ? { sitSecondaryHash: this.currentAnchorSecHash } : {}),
-                ...(this.currentAnchorSecMassY !== null
-                  ? { sitSecondaryMassY: this.currentAnchorSecMassY }
-                  : {}),
-              }
-            : {
-                standFaceY: this.currentAnchorFaceY,
-                standBgHash: this.currentAnchorBgHash,
-                ...(this.currentAnchorSecHash
-                  ? { standSecondaryHash: this.currentAnchorSecHash }
-                  : {}),
-                ...(this.currentAnchorSecMassY !== null
-                  ? { standSecondaryMassY: this.currentAnchorSecMassY }
-                  : {}),
-              };
-        onLearn(prevPatch);
+  private buildBankPatch(
+    calibration: PostureCalibration,
+    target: PostureState,
+    primaryBg: number[] | null | undefined,
+    secBg: number[] | null | undefined,
+    nowWallMs: number,
+    options?: {
+      pruneOpposite?: boolean;
+      alsoSeedOpposite?: { primaryBg: number[] | null; secBg: number[] | null };
+      incrementConfirmed?: boolean;
+    }
+  ): Partial<PostureCalibration> {
+    const camKey = normalizeCamKey(this.primaryCameraKey);
+    const existingBanks = calibration.cameraBanks ?? {};
+    const curBank: CameraPostureBank = existingBanks[camKey] ?? {
+      sitSamples: [],
+      standSamples: [],
+      sitSecondarySamples: [],
+      standSecondarySamples: [],
+      updatedAt: nowWallMs,
+    };
+
+    let sitSamples = validSamples(curBank.sitSamples);
+    let standSamples = validSamples(curBank.standSamples);
+    let sitSec = validSamples(curBank.sitSecondarySamples);
+    let standSec = validSamples(curBank.standSecondarySamples);
+
+    if (target === 'sitting') {
+      sitSamples = addSampleToBank(sitSamples, primaryBg);
+      if (secBg) sitSec = addSampleToBank(sitSec, secBg);
+      if (options?.pruneOpposite) {
+        standSamples = pruneConflictingSamples(standSamples, primaryBg, 0.22);
+        if (secBg) standSec = pruneConflictingSamples(standSec, secBg, 0.22);
       }
-
-      this.postureState = next;
-      this.boutStartWallMs = nowWallMs;
-      this.captureCurrentAnchors();
-
-      if (onLearn && this.lastPrimaryBgHash) {
-        const nextPatch: Partial<PostureCalibration> =
-          next === 'sitting'
-            ? {
-                sitFaceY: this.lastPrimaryFaceY,
-                sitBgHash: this.lastPrimaryBgHash,
-                ...(this.lastSecondarySample
-                  ? {
-                      sitSecondaryHash: this.lastSecondarySample.edgeHash,
-                      sitSecondaryMassY: this.lastSecondarySample.upperMassY,
-                    }
-                  : {}),
-                updatedAt: nowWallMs,
-              }
-            : {
-                standFaceY: this.lastPrimaryFaceY,
-                standBgHash: this.lastPrimaryBgHash,
-                ...(this.lastSecondarySample
-                  ? {
-                      standSecondaryHash: this.lastSecondarySample.edgeHash,
-                      standSecondaryMassY: this.lastSecondarySample.upperMassY,
-                    }
-                  : {}),
-                updatedAt: nowWallMs,
-              };
-        onLearn(nextPatch);
+      if (options?.alsoSeedOpposite?.primaryBg && standSamples.length === 0) {
+        standSamples = addSampleToBank(standSamples, options.alsoSeedOpposite.primaryBg);
+        if (options.alsoSeedOpposite.secBg) {
+          standSec = addSampleToBank(standSec, options.alsoSeedOpposite.secBg);
+        }
+      }
+    } else {
+      standSamples = addSampleToBank(standSamples, primaryBg);
+      if (secBg) standSec = addSampleToBank(standSec, secBg);
+      if (options?.pruneOpposite) {
+        sitSamples = pruneConflictingSamples(sitSamples, primaryBg, 0.22);
+        if (secBg) sitSec = pruneConflictingSamples(sitSec, secBg, 0.22);
+      }
+      if (options?.alsoSeedOpposite?.primaryBg && sitSamples.length === 0) {
+        sitSamples = addSampleToBank(sitSamples, options.alsoSeedOpposite.primaryBg);
+        if (options.alsoSeedOpposite.secBg) {
+          sitSec = addSampleToBank(sitSec, options.alsoSeedOpposite.secBg);
+        }
       }
     }
-    this.postureSource = 'manual';
-    this.pendingCandidate = null;
-    this.pendingPrompt = null;
-    this.posturePromptCooldownUntilWallMs = nowWallMs + POSTURE_COOLDOWN_AFTER_YES_MS;
-    savePostureStretch(this.postureState, this.boutStartWallMs, nowWallMs);
-    this.lastPosturePersistWallMs = nowWallMs;
+
+    const nextBank: CameraPostureBank = {
+      sitSamples,
+      standSamples,
+      sitSecondarySamples: sitSec,
+      standSecondarySamples: standSec,
+      updatedAt: nowWallMs,
+    };
+    this.autoSitStandReady = sitSamples.length >= 1 && standSamples.length >= 1;
+
+    const patch: Partial<PostureCalibration> = {
+      cameraBanks: {
+        ...existingBanks,
+        [camKey]: nextBank,
+      },
+      updatedAt: nowWallMs,
+    };
+    if (options?.incrementConfirmed) {
+      patch.confirmedSwitches = (calibration.confirmedSwitches || 0) + 1;
+    }
+    if (target === 'sitting') {
+      if (this.lastPrimaryFaceY !== null) patch.sitFaceY = this.lastPrimaryFaceY;
+      if (primaryBg) patch.sitBgHash = primaryBg;
+      if (secBg) patch.sitSecondaryHash = secBg;
+    } else {
+      if (this.lastPrimaryFaceY !== null) patch.standFaceY = this.lastPrimaryFaceY;
+      if (primaryBg) patch.standBgHash = primaryBg;
+      if (secBg) patch.standSecondaryHash = secBg;
+    }
+    return patch;
   }
 
   /**
-   * Handles the user's answer to the rare "Looks like you stood up / sat down" confirmation bar,
-   * automatically updating both cameras' learned posture references so detection keeps improving.
+   * Zero-poisoning manual posture signal:
+   * - ALWAYS saves the live background into the posture the user tapped (even if already selected,
+   *   so tapping the active state teaches a new lighting/desk angle!).
+   * - Only seeds the previous posture if it had 0 samples AND the user was settled >= 45s
+   *   AND the background genuinely shifted (>= 0.24) — so fixing a wrong startup label NEVER poisons the opposite state.
+   */
+  setPostureManual(
+    next: PostureState,
+    calibration: PostureCalibration,
+    onLearn?: (patch: Partial<PostureCalibration>) => void,
+    nowWallMs: number = Date.now()
+  ): { autoReady: boolean } {
+    const prev = this.postureState;
+    const switched = prev !== next;
+
+    const settledPrevLongEnough =
+      switched &&
+      this.anchorCapturedAtWallMs > 0 &&
+      nowWallMs - this.anchorCapturedAtWallMs >= 45_000 &&
+      this.currentAnchorBgHash !== null &&
+      this.lastPrimaryBgHash !== null &&
+      bgSignatureDistance(this.currentAnchorBgHash, this.lastPrimaryBgHash) >= 0.24;
+
+    if (onLearn && this.lastPrimaryBgHash) {
+      const patch = this.buildBankPatch(
+        calibration,
+        next,
+        this.lastPrimaryBgHash,
+        this.lastSecondarySample?.edgeHash ?? null,
+        nowWallMs,
+        {
+          pruneOpposite: true,
+          incrementConfirmed: switched,
+          alsoSeedOpposite: settledPrevLongEnough
+            ? {
+                primaryBg: this.currentAnchorBgHash,
+                secBg: this.currentAnchorSecHash,
+              }
+            : undefined,
+        }
+      );
+      onLearn(patch);
+    }
+
+    if (switched) {
+      this.postureState = next;
+      this.boutStartWallMs = nowWallMs;
+      this.lastAutoSwitchUndo = null;
+    }
+    this.captureCurrentAnchors(nowWallMs);
+    this.postureSource = 'manual';
+    this.pendingCandidate = null;
+    this.pendingPrompt = null;
+    this.posturePromptCooldownUntilWallMs = nowWallMs + POSTURE_COOLDOWN_AFTER_MANUAL_MS;
+    savePostureStretch(this.postureState, this.boutStartWallMs, nowWallMs);
+    this.lastPosturePersistWallMs = nowWallMs;
+    return { autoReady: this.autoSitStandReady };
+  }
+
+  /**
+   * 1-tap Undo for a quiet automatic posture switch:
+   * Reverts posture + restores the previous stretch duration, learns the current view as the
+   * true posture in this camera's bank, and prunes any conflicting bad sample from the wrong bank.
+   */
+  undoAutoPostureSwitch(
+    calibration: PostureCalibration,
+    onLearn: (patch: Partial<PostureCalibration>) => void,
+    nowWallMs: number = Date.now()
+  ): PostureState | null {
+    const undo = this.lastAutoSwitchUndo;
+    this.lastAutoSwitchUndo = null;
+    if (!undo) return null;
+
+    this.postureState = undo.from;
+    this.postureSource = 'manual';
+    this.boutStartWallMs = undo.prevBoutStartWallMs;
+    this.pendingCandidate = null;
+    this.pendingPrompt = null;
+    this.captureCurrentAnchors(nowWallMs);
+    this.posturePromptCooldownUntilWallMs = nowWallMs + POSTURE_COOLDOWN_AFTER_NO_MS;
+    savePostureStretch(this.postureState, this.boutStartWallMs, nowWallMs);
+    this.lastPosturePersistWallMs = nowWallMs;
+
+    if (this.lastPrimaryBgHash) {
+      const patch = this.buildBankPatch(
+        calibration,
+        undo.from,
+        this.lastPrimaryBgHash,
+        this.lastSecondarySample?.edgeHash ?? null,
+        nowWallMs,
+        { pruneOpposite: true }
+      );
+      onLearn(patch);
+    }
+    return undo.from;
+  }
+
+  /**
+   * Handles the user's answer to the one-time zero-calibration confirmation bar,
+   * cleanly seeding the active camera's bank so hands-free auto-switching unlocks immediately.
    */
   resolvePosturePrompt(
     accepted: boolean,
@@ -282,82 +473,51 @@ export class RhythmSignalProcessor {
     if (!prompt) return;
 
     if (accepted) {
-      const prev = this.postureState;
       const next = prompt.candidate;
-      const patch: Partial<PostureCalibration> = {
-        confirmedSwitches: (calibration.confirmedSwitches || 0) + 1,
-        updatedAt: nowWallMs,
-      };
+      const bgMoved =
+        this.currentAnchorBgHash !== null &&
+        this.lastPrimaryBgHash !== null &&
+        bgSignatureDistance(this.currentAnchorBgHash, this.lastPrimaryBgHash) >= 0.2;
 
-      // Save previous posture anchor if not yet learned
-      if (this.currentAnchorBgHash) {
-        if (prev === 'sitting') {
-          if (calibration.sitFaceY === null && this.currentAnchorFaceY !== null) {
-            patch.sitFaceY = this.currentAnchorFaceY;
-          }
-          if (!calibration.sitBgHash) patch.sitBgHash = this.currentAnchorBgHash;
-          if (!calibration.sitSecondaryHash && this.currentAnchorSecHash) {
-            patch.sitSecondaryHash = this.currentAnchorSecHash;
-            patch.sitSecondaryMassY = this.currentAnchorSecMassY;
-          }
-        } else {
-          if (calibration.standFaceY === null && this.currentAnchorFaceY !== null) {
-            patch.standFaceY = this.currentAnchorFaceY;
-          }
-          if (!calibration.standBgHash) patch.standBgHash = this.currentAnchorBgHash;
-          if (!calibration.standSecondaryHash && this.currentAnchorSecHash) {
-            patch.standSecondaryHash = this.currentAnchorSecHash;
-            patch.standSecondaryMassY = this.currentAnchorSecMassY;
-          }
+      const patch = this.buildBankPatch(
+        calibration,
+        next,
+        this.lastPrimaryBgHash,
+        this.lastSecondarySample?.edgeHash ?? null,
+        nowWallMs,
+        {
+          pruneOpposite: true,
+          incrementConfirmed: true,
+          alsoSeedOpposite: bgMoved
+            ? {
+                primaryBg: this.currentAnchorBgHash,
+                secBg: this.currentAnchorSecHash,
+              }
+            : undefined,
         }
-      }
-
-      // Save newly confirmed posture's fresh dual-camera snapshot
-      if (next === 'sitting') {
-        if (this.lastPrimaryFaceY !== null) patch.sitFaceY = this.lastPrimaryFaceY;
-        if (this.lastPrimaryBgHash) patch.sitBgHash = this.lastPrimaryBgHash;
-        if (this.lastSecondarySample) {
-          patch.sitSecondaryHash = this.lastSecondarySample.edgeHash;
-          patch.sitSecondaryMassY = this.lastSecondarySample.upperMassY;
-        }
-      } else {
-        if (this.lastPrimaryFaceY !== null) patch.standFaceY = this.lastPrimaryFaceY;
-        if (this.lastPrimaryBgHash) patch.standBgHash = this.lastPrimaryBgHash;
-        if (this.lastSecondarySample) {
-          patch.standSecondaryHash = this.lastSecondarySample.edgeHash;
-          patch.standSecondaryMassY = this.lastSecondarySample.upperMassY;
-        }
-      }
+      );
 
       this.postureState = next;
       this.postureSource = 'auto';
       this.boutStartWallMs = nowWallMs;
-      this.captureCurrentAnchors();
-      this.posturePromptCooldownUntilWallMs = nowWallMs + POSTURE_COOLDOWN_AFTER_YES_MS;
+      this.captureCurrentAnchors(nowWallMs);
+      this.posturePromptCooldownUntilWallMs = nowWallMs + POSTURE_COOLDOWN_AFTER_AUTO_MS;
       savePostureStretch(this.postureState, this.boutStartWallMs, nowWallMs);
       this.lastPosturePersistWallMs = nowWallMs;
       onLearn(patch);
       onSwitched(next);
     } else {
-      // User said "No, still sitting/standing" -> learn this view as the current posture & back off 10 min!
+      // User said "No, still sitting/standing" -> learn this view as the current posture & back off 5 min
       const cur = this.postureState;
-      const patch: Partial<PostureCalibration> = { updatedAt: nowWallMs };
-      if (cur === 'sitting') {
-        if (this.lastPrimaryFaceY !== null) patch.sitFaceY = this.lastPrimaryFaceY;
-        if (this.lastPrimaryBgHash) patch.sitBgHash = this.lastPrimaryBgHash;
-        if (this.lastSecondarySample) {
-          patch.sitSecondaryHash = this.lastSecondarySample.edgeHash;
-          patch.sitSecondaryMassY = this.lastSecondarySample.upperMassY;
-        }
-      } else {
-        if (this.lastPrimaryFaceY !== null) patch.standFaceY = this.lastPrimaryFaceY;
-        if (this.lastPrimaryBgHash) patch.standBgHash = this.lastPrimaryBgHash;
-        if (this.lastSecondarySample) {
-          patch.standSecondaryHash = this.lastSecondarySample.edgeHash;
-          patch.standSecondaryMassY = this.lastSecondarySample.upperMassY;
-        }
-      }
-      this.captureCurrentAnchors();
+      const patch = this.buildBankPatch(
+        calibration,
+        cur,
+        this.lastPrimaryBgHash,
+        this.lastSecondarySample?.edgeHash ?? null,
+        nowWallMs,
+        { pruneOpposite: true }
+      );
+      this.captureCurrentAnchors(nowWallMs);
       this.posturePromptCooldownUntilWallMs = nowWallMs + POSTURE_COOLDOWN_AFTER_NO_MS;
       onLearn(patch);
     }
@@ -399,10 +559,10 @@ export class RhythmSignalProcessor {
     this.pendingCandidate = null;
     this.pendingPrompt = null;
     this.posturePromptCooldownUntilWallMs = Date.now() + 20_000; // give 20s to settle after pressing Begin
-    this.currentAnchorFaceY = null;
     this.currentAnchorBgHash = null;
     this.currentAnchorSecHash = null;
-    this.currentAnchorSecMassY = null;
+    this.anchorCapturedAtWallMs = 0;
+    this.lastAutoSwitchUndo = null;
     this.lastPrimaryFaceY = null;
     this.lastPrimaryBgHash = null;
     this.lastSecondarySample = null;
@@ -459,7 +619,7 @@ export class RhythmSignalProcessor {
       nowWallMs - this.pendingPrompt.createdAt >= POSTURE_PROMPT_AUTO_DISMISS_MS
     ) {
       this.pendingPrompt = null;
-      this.posturePromptCooldownUntilWallMs = nowWallMs + POSTURE_COOLDOWN_AFTER_YES_MS;
+      this.posturePromptCooldownUntilWallMs = nowWallMs + POSTURE_COOLDOWN_AFTER_AUTO_MS;
     }
 
     return {
@@ -484,6 +644,7 @@ export class RhythmSignalProcessor {
       dualCameraActive: this.dualCameraActive,
       secondaryCameraLabel: this.secondaryCameraLabel,
       pendingPosturePrompt: this.pendingPrompt,
+      autoSitStandReady: this.autoSitStandReady,
     };
   }
 
@@ -544,11 +705,19 @@ export class RhythmSignalProcessor {
     nowWallMs: number = Date.now()
   ): LiveRhythmState {
     const ub = frame.upperBody;
+    this.primaryCameraKey = normalizeCamKey(context.primaryCameraLabel);
     this.dualCameraActive = context.dualCameraActive;
     this.secondaryCameraLabel = context.secondaryCameraLabel;
     if (context.secondaryCam) {
       this.lastSecondarySample = context.secondaryCam;
     }
+
+    const activeBank = calibration.cameraBanks?.[this.primaryCameraKey];
+    this.autoSitStandReady = Boolean(
+      activeBank &&
+        validSamples(activeBank.sitSamples).length >= 1 &&
+        validSamples(activeBank.standSamples).length >= 1
+    );
 
     if (!frame.facePresent || !ub.headCenter) {
       this.aboveThresholdSec = Math.max(0, this.aboveThresholdSec - dtSec * 0.6);
@@ -567,7 +736,7 @@ export class RhythmSignalProcessor {
 
     // Capture initial anchors once settled after session start
     if (this.currentAnchorBgHash === null && ub.bgHash && this.neutralSamples >= 4) {
-      this.captureCurrentAnchors();
+      this.captureCurrentAnchors(nowWallMs);
     }
 
     // 1. Auto-learn personal neutral posture over the first ~14 calm frames
@@ -890,146 +1059,160 @@ export class RhythmSignalProcessor {
       );
     }
 
-    // 6. Dual-Camera Sit vs. Stand Detection + Rare Gentle Confirmation Prompt
+    // 6. Hands-Free Per-Camera Background Sit vs. Stand Detection
+    //    Uses person-masked room strips + vertical desk-shift correlation + per-camera rolling memory banks.
     if (
       settings.workContext === 'desk' &&
       settings.sitStandGuidanceEnabled &&
       !this.pendingPrompt &&
       nowWallMs >= this.posturePromptCooldownUntilWallMs &&
-      !frame.usingOcclusionCache
+      !frame.usingOcclusionCache &&
+      ub.bgHash &&
+      ub.bgHash.length === BG_SIGNATURE_LEN
     ) {
       const opposite: PostureState = this.postureState === 'sitting' ? 'standing' : 'sitting';
+      const camBank = calibration.cameraBanks?.[this.primaryCameraKey];
+      const sitBank = validSamples(camBank?.sitSamples);
+      const standBank = validSamples(camBank?.standSamples);
+      const secSitBank = validSamples(camBank?.sitSecondarySamples);
+      const secStandBank = validSamples(camBank?.standSecondarySamples);
+
       let candidate: PostureState | null = null;
       let reason = '';
-      let highConfidenceLearned = false;
+      let autoSwitchSilently = false;
 
-      // Mode A: Compare against learned / calibrated Sitting & Standing references (supports BOTH cameras!)
-      const hasPrimaryFaceCal =
-        calibration.sitFaceY !== null && calibration.standFaceY !== null;
-      const hasPrimaryBgCal = Boolean(calibration.sitBgHash && calibration.standBgHash && ub.bgHash);
-      const hasSecondaryCal = Boolean(
-        calibration.sitSecondaryHash &&
-          calibration.standSecondaryHash &&
-          context.secondaryCam
-      );
+      if (sitBank.length >= 1 && standBank.length >= 1) {
+        // Mode A: Active camera has learned both Sitting & Standing -> Hands-Free Auto-Switching!
+        const sitMatch = minDistToBank(ub.bgHash, sitBank);
+        const standMatch = minDistToBank(ub.bgHash, standBank);
+        const sep = Math.max(0.16, clusterSeparation(sitBank, standBank));
 
-      if (hasPrimaryFaceCal || hasPrimaryBgCal || hasSecondaryCal) {
-        let votesForOpposite = 0;
-        let votesForCurrent = 0;
+        const dCurrent = this.postureState === 'sitting' ? sitMatch.dist : standMatch.dist;
+        const dOpposite = this.postureState === 'sitting' ? standMatch.dist : sitMatch.dist;
+        const closestCurrent = this.postureState === 'sitting' ? sitMatch.closest : standMatch.closest;
+        const primaryMargin = (dCurrent - dOpposite) / sep;
 
-        if (hasPrimaryFaceCal) {
-          const yGap = Math.abs(calibration.sitFaceY! - calibration.standFaceY!);
-          if (yGap >= 0.08) {
-            const dSit = Math.abs(ub.headCenter.y - calibration.sitFaceY!);
-            const dStand = Math.abs(ub.headCenter.y - calibration.standFaceY!);
-            if (Math.abs(dSit - dStand) >= yGap * 0.25) {
-              const pick: PostureState = dStand < dSit ? 'standing' : 'sitting';
-              if (pick === opposite) votesForOpposite += 1.4;
-              else votesForCurrent += 1.4;
-            }
-          }
+        // Check physical vertical background shift direction from closest current reference
+        const vShift = estimateVerticalBgShift(closestCurrent, ub.bgHash);
+        const expectedDir = opposite === 'standing' ? 1 : -1;
+        const shiftMatchesDir =
+          vShift.confidence > 0 && Math.sign(vShift.shiftBands) === expectedDir;
+        const shiftBonus = shiftMatchesDir ? 0.14 : 0;
+
+        // Cross-check secondary camera bank if active & seeded
+        const hasSecBank = Boolean(
+          context.secondaryCam &&
+            context.secondaryCam.edgeHash.length === BG_SIGNATURE_LEN &&
+            secSitBank.length >= 1 &&
+            secStandBank.length >= 1
+        );
+        let secMargin = 0;
+        if (hasSecBank && context.secondaryCam) {
+          const secSit = minDistToBank(context.secondaryCam.edgeHash, secSitBank);
+          const secStand = minDistToBank(context.secondaryCam.edgeHash, secStandBank);
+          const secSep = Math.max(0.16, clusterSeparation(secSitBank, secStandBank));
+          const dSecCur = this.postureState === 'sitting' ? secSit.dist : secStand.dist;
+          const dSecOpp = this.postureState === 'sitting' ? secStand.dist : secSit.dist;
+          secMargin = (dSecCur - dSecOpp) / secSep;
         }
 
-        if (hasPrimaryBgCal) {
-          const dSit = hashDistance(ub.bgHash, calibration.sitBgHash);
-          const dStand = hashDistance(ub.bgHash, calibration.standBgHash);
-          const sep = hashDistance(calibration.sitBgHash, calibration.standBgHash);
-          if (sep > 0.14 && Math.abs(dSit - dStand) > sep * 0.22) {
-            const pick: PostureState = dStand < dSit ? 'standing' : 'sitting';
-            if (pick === opposite) votesForOpposite += 1.1;
-            else votesForCurrent += 1.1;
-          }
-        }
+        const strongSingleMatch =
+          dOpposite < dCurrent &&
+          dOpposite <= 0.44 &&
+          primaryMargin + shiftBonus >= 0.24;
 
-        if (hasSecondaryCal && context.secondaryCam) {
-          const dSit = hashDistance(context.secondaryCam.edgeHash, calibration.sitSecondaryHash);
-          const dStand = hashDistance(
-            context.secondaryCam.edgeHash,
-            calibration.standSecondaryHash
-          );
-          const sep = hashDistance(calibration.sitSecondaryHash, calibration.standSecondaryHash);
-          if (sep > 0.14 && Math.abs(dSit - dStand) > sep * 0.22) {
-            const pick: PostureState = dStand < dSit ? 'standing' : 'sitting';
-            if (pick === opposite) votesForOpposite += 1.3;
-            else votesForCurrent += 1.3;
-          }
+        const strongDualMatch =
+          hasSecBank &&
+          primaryMargin > 0.06 &&
+          secMargin > 0.06 &&
+          (primaryMargin + secMargin) * 0.5 + shiftBonus >= 0.17;
 
-          if (
-            calibration.sitSecondaryMassY !== null &&
-            calibration.standSecondaryMassY !== null
-          ) {
-            const mGap = Math.abs(
-              calibration.sitSecondaryMassY - calibration.standSecondaryMassY
-            );
-            if (mGap >= 0.045) {
-              const dmSit = Math.abs(
-                context.secondaryCam.upperMassY - calibration.sitSecondaryMassY
-              );
-              const dmStand = Math.abs(
-                context.secondaryCam.upperMassY - calibration.standSecondaryMassY
-              );
-              if (Math.abs(dmSit - dmStand) >= mGap * 0.25) {
-                const pick: PostureState = dmStand < dmSit ? 'standing' : 'sitting';
-                if (pick === opposite) votesForOpposite += 0.8;
-                else votesForCurrent += 0.8;
-              }
-            }
-          }
-        }
-
-        if (votesForOpposite >= 1.1 && votesForOpposite > votesForCurrent + 0.5) {
+        if (strongDualMatch || strongSingleMatch) {
           candidate = opposite;
-          reason = hasSecondaryCal ? 'Both cameras matched' : 'Camera angle matched';
-          highConfidenceLearned =
-            (calibration.confirmedSwitches || 0) >= 3 && votesForOpposite >= 2.1;
+          reason = strongDualMatch ? 'Both cameras matched' : 'Background matched';
+          autoSwitchSilently = true;
+        } else if (
+          // Passive daylight/lamp drift adaptation: quietly add a fresh rolling sample when
+          // settled in the current posture for >= 5m and lighting gently drifted
+          nowWallMs - this.boutStartWallMs >= 5 * 60 * 1000 &&
+          nowWallMs - this.lastPassiveRefreshWallMs >= PASSIVE_LIGHTING_REFRESH_MS &&
+          dCurrent < dOpposite - 0.08 &&
+          dCurrent >= 0.14 &&
+          dCurrent <= 0.28
+        ) {
+          this.lastPassiveRefreshWallMs = nowWallMs;
+          const refreshPatch = this.buildBankPatch(
+            calibration,
+            this.postureState,
+            ub.bgHash,
+            context.secondaryCam?.edgeHash ?? null,
+            nowWallMs
+          );
+          callbacks.onLearnPostureCalibration(refreshPatch);
         }
-      } else if (this.currentAnchorBgHash && ub.bgHash) {
-        // Mode B: Zero-calibration transition detection!
-        // Detects a clear, sustained vertical / background shift across 1 or 2 cameras without prior setup.
-        const primaryBgShift = hashDistance(ub.bgHash, this.currentAnchorBgHash);
-        const faceYShift =
-          this.currentAnchorFaceY !== null
-            ? Math.abs(ub.headCenter.y - this.currentAnchorFaceY)
+      } else if (this.currentAnchorBgHash && this.currentAnchorBgHash.length === BG_SIGNATURE_LEN) {
+        // Mode B: Zero-calibration transition detection using coherent vertical room shift!
+        const primaryShift = estimateVerticalBgShift(this.currentAnchorBgHash, ub.bgHash);
+        const primaryDist = bgSignatureDistance(this.currentAnchorBgHash, ub.bgHash);
+        const expectedDir = opposite === 'standing' ? 1 : -1;
+        const primaryVerticalMoved =
+          primaryShift.confidence >= 0.62 && Math.sign(primaryShift.shiftBands) === expectedDir;
+
+        const secDist =
+          this.currentAnchorSecHash &&
+          context.secondaryCam &&
+          this.currentAnchorSecHash.length === BG_SIGNATURE_LEN
+            ? bgSignatureDistance(this.currentAnchorSecHash, context.secondaryCam.edgeHash)
             : 0;
-        const secBgShift =
-          this.currentAnchorSecHash && context.secondaryCam
-            ? hashDistance(context.secondaryCam.edgeHash, this.currentAnchorSecHash)
-            : 0;
-        const secMassShift =
-          this.currentAnchorSecMassY !== null && context.secondaryCam
-            ? Math.abs(context.secondaryCam.upperMassY - this.currentAnchorSecMassY)
-            : 0;
+        const secShift =
+          this.currentAnchorSecHash &&
+          context.secondaryCam &&
+          this.currentAnchorSecHash.length === BG_SIGNATURE_LEN
+            ? estimateVerticalBgShift(this.currentAnchorSecHash, context.secondaryCam.edgeHash)
+            : { shiftBands: 0, confidence: 0 };
+        const secVerticalMoved =
+          secShift.confidence >= 0.6 && Math.sign(secShift.shiftBands) === expectedDir;
 
         const bothCamerasShifted =
           Boolean(this.currentAnchorSecHash && context.secondaryCam) &&
-          primaryBgShift >= 0.34 &&
-          (secBgShift >= 0.32 || secMassShift >= 0.065);
+          primaryDist >= 0.34 &&
+          secDist >= 0.3;
 
-        const strongSingleShift =
-          faceYShift >= 0.13 || (!this.currentAnchorSecHash && primaryBgShift >= 0.58);
-
-        if (bothCamerasShifted || strongSingleShift) {
+        if ((primaryVerticalMoved && primaryDist >= 0.22) || (primaryVerticalMoved && secVerticalMoved) || bothCamerasShifted) {
           candidate = opposite;
-          reason = bothCamerasShifted ? 'Both cameras saw a height shift' : 'Desk height changed';
+          reason =
+            primaryVerticalMoved && secVerticalMoved
+              ? 'Both cameras saw the desk height shift'
+              : primaryVerticalMoved
+                ? opposite === 'standing'
+                  ? 'Background shifted down (desk rose)'
+                  : 'Background shifted up (desk lowered)'
+                : 'Both cameras saw a height shift';
         }
       }
 
       if (candidate && candidate !== this.postureState) {
         if (this.pendingCandidate?.candidate === candidate) {
           if (nowMs - this.pendingCandidate.sinceMs >= POSTURE_CANDIDATE_CONFIRM_MS) {
-            if (highConfidenceLearned) {
-              // After 3+ confirmed switches with strong dual-camera agreement, switch automatically!
+            if (autoSwitchSilently) {
+              const prev = this.postureState;
+              this.lastAutoSwitchUndo = {
+                from: prev,
+                to: candidate,
+                prevBoutStartWallMs: this.boutStartWallMs,
+                switchedAtWallMs: nowWallMs,
+              };
               this.postureState = candidate;
               this.postureSource = 'auto';
               this.boutStartWallMs = nowWallMs;
-              this.captureCurrentAnchors();
+              this.captureCurrentAnchors(nowWallMs);
               this.pendingCandidate = null;
-              this.posturePromptCooldownUntilWallMs = nowWallMs + POSTURE_COOLDOWN_AFTER_YES_MS;
+              this.posturePromptCooldownUntilWallMs = nowWallMs + POSTURE_COOLDOWN_AFTER_AUTO_MS;
               savePostureStretch(this.postureState, this.boutStartWallMs, nowWallMs);
               this.lastPosturePersistWallMs = nowWallMs;
-              callbacks.onPostureAutoSwitched(candidate);
+              callbacks.onPostureAutoSwitched(candidate, prev);
             } else {
-              // Show a single quiet, non-blocking confirmation bar in Today & PiP
+              // One-time quiet confirmation bar before both postures are seeded on this camera
               this.pendingPrompt = {
                 candidate,
                 reason: this.pendingCandidate.reason,

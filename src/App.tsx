@@ -1123,6 +1123,15 @@ export function App() {
       {session.whisper ? (
         <div className="whisper-toast" role="status" aria-live="polite">
           <span>{session.whisper.message}</span>
+          {session.whisper.undoPostureTarget && (
+            <button
+              type="button"
+              className="whisper-undo"
+              onClick={session.undoAutoPostureSwitch}
+            >
+              Undo
+            </button>
+          )}
           {session.whisper.undoEventId && (
             <button
               type="button"

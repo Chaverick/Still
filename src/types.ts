@@ -29,6 +29,17 @@ export interface PostureChangePrompt {
   createdAt: number;
 }
 
+export interface CameraPostureBank {
+  /** Rolling up to 6 person-masked background signatures captured while Sitting */
+  sitSamples: number[][];
+  /** Rolling up to 6 person-masked background signatures captured while Standing */
+  standSamples: number[][];
+  /** Optional rolling secondary-camera signatures captured at the same time */
+  sitSecondarySamples?: number[][];
+  standSecondarySamples?: number[][];
+  updatedAt: number;
+}
+
 export interface PostureCalibration {
   neutralEyeSpan: number | null;
   neutralShoulderSpan: number | null;
@@ -46,6 +57,8 @@ export interface PostureCalibration {
   confirmedSwitches: number;
   acceptedYawSymmetry?: number | null;
   acceptedTopDownStrength?: number | null;
+  /** Per-camera rolling background memory banks keyed by normalized camera label */
+  cameraBanks?: Record<string, CameraPostureBank>;
   updatedAt: number | null;
 }
 
@@ -250,6 +263,7 @@ export interface LiveRhythmState {
   dualCameraActive: boolean;
   secondaryCameraLabel: string;
   pendingPosturePrompt: PostureChangePrompt | null;
+  autoSitStandReady: boolean;
 }
 
 export type EngineStatus =

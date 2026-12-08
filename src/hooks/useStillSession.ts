@@ -51,6 +51,7 @@ export interface WhisperToast {
   message: string;
   undoEventId?: string;
   falseAlarmEventId?: string;
+  undoPostureTarget?: PostureState;
 }
 
 export interface RhythmTickSample {
@@ -231,12 +232,13 @@ export function useStillSession({
       message: string,
       undoEventId?: string,
       durationMs = 5500,
-      falseAlarmEventId?: string
+      falseAlarmEventId?: string,
+      undoPostureTarget?: PostureState
     ) => {
       if (whisperTimerRef.current) {
         window.clearTimeout(whisperTimerRef.current);
       }
-      setWhisper({ id: Date.now(), message, undoEventId, falseAlarmEventId });
+      setWhisper({ id: Date.now(), message, undoEventId, falseAlarmEventId, undoPostureTarget });
       whisperTimerRef.current = window.setTimeout(() => {
         setWhisper(null);
         whisperTimerRef.current = null;
@@ -650,20 +652,23 @@ export function useStillSession({
         {
           secondaryCam,
           dualCameraActive: Boolean(dualCamRef.current?.isActive),
+          primaryCameraLabel: formatCameraLabel(streamRef.current?.getVideoTracks()[0]?.label),
           secondaryCameraLabel: dualCamRef.current?.label || '',
           inMeetingMode: inMeetingModeRef.current,
         },
         {
           onFaceTouch: (region) => onFaceTouchRef.current(region),
           onReliefMove: (kind) => onReliefMoveRef.current(kind),
-          onPostureAutoSwitched: (next) => {
+          onPostureAutoSwitched: (next, prev) => {
             onPostureSwitchedRef.current(next, 'auto');
             showWhisper(
               next === 'standing'
                 ? 'Switched to Standing automatically'
                 : 'Switched to Sitting automatically',
               undefined,
-              3200
+              6500,
+              undefined,
+              prev
             );
           },
           onLearnPostureCalibration: (patch) => onUpdateCalibrationRef.current(patch),
@@ -1824,7 +1829,11 @@ export function useStillSession({
   const setPostureManual = useCallback(
     (next: PostureState) => {
       const prev = rhythmRef.current.postureState;
-      processorRef.current?.setPostureManual(next, onUpdateCalibrationRef.current);
+      const res = processorRef.current?.setPostureManual(
+        next,
+        calibrationRef.current,
+        onUpdateCalibrationRef.current
+      );
       const updated = processorRef.current?.getState(
         settingsRef.current,
         Date.now(),
@@ -1835,19 +1844,55 @@ export function useStillSession({
         rhythmRef.current = updated;
         setRhythm(updated);
       }
+      const label = next === 'standing' ? 'Standing' : 'Sitting';
+      const otherLabel = next === 'standing' ? 'Sitting' : 'Standing';
       if (prev !== next) {
         onPostureSwitchedRef.current(next, 'manual');
         showWhisper(
-          next === 'standing'
-            ? 'Switched to Standing · learned this view'
-            : 'Switched to Sitting · learned this view',
+          res?.autoReady
+            ? `Switched to ${label} · hands-free Sit/Stand active`
+            : `Switched to ${label} · tap ${otherLabel} once next time to unlock auto-switch`,
           undefined,
-          3200
+          3800
+        );
+      } else if (runningRef.current) {
+        showWhisper(
+          res?.autoReady
+            ? `Refreshed ${label} background · hands-free auto-switch active`
+            : `Saved ${label} background · tap ${otherLabel} once when you switch to unlock auto`,
+          undefined,
+          3600
         );
       }
     },
     [showWhisper]
   );
+
+  const undoAutoPostureSwitch = useCallback(() => {
+    const revertedTo = processorRef.current?.undoAutoPostureSwitch(
+      calibrationRef.current,
+      onUpdateCalibrationRef.current
+    );
+    const updated = processorRef.current?.getState(
+      settingsRef.current,
+      Date.now(),
+      performance.now(),
+      inMeetingModeRef.current
+    );
+    if (updated) {
+      rhythmRef.current = updated;
+      setRhythm(updated);
+    }
+    if (revertedTo) {
+      showWhisper(
+        `Reverted to ${revertedTo === 'standing' ? 'Standing' : 'Sitting'} · learned this view for next time`,
+        undefined,
+        3800
+      );
+    } else {
+      dismissWhisper();
+    }
+  }, [dismissWhisper, showWhisper]);
 
   const confirmPosturePrompt = useCallback(
     (accepted: boolean) => {
@@ -1938,25 +1983,27 @@ export function useStillSession({
         showWhisper('Start your session first so we can capture this position', undefined, 4000);
         return;
       }
-      const sec = dualCamRef.current?.sample(performance.now()) ?? null;
+      const res = processorRef.current?.setPostureManual(
+        which,
+        calibrationRef.current,
+        onUpdateCalibrationRef.current
+      );
       if (which === 'sitting') {
-        onUpdateCalibration({
-          sitFaceY: f.upperBody.headCenter.y,
-          sitBgHash: f.upperBody.bgHash,
-          ...(sec ? { sitSecondaryHash: sec.edgeHash, sitSecondaryMassY: sec.upperMassY } : {}),
-          updatedAt: Date.now(),
-        });
-        processorRef.current?.setPostureManual('sitting');
-        showWhisper('Sitting position saved · now stand up and tap "Save standing"', undefined, 4500);
+        showWhisper(
+          res?.autoReady
+            ? 'Sitting view saved · hands-free Sit/Stand active'
+            : 'Sitting view saved · now stand up and tap "Save standing"',
+          undefined,
+          4500
+        );
       } else {
-        onUpdateCalibration({
-          standFaceY: f.upperBody.headCenter.y,
-          standBgHash: f.upperBody.bgHash,
-          ...(sec ? { standSecondaryHash: sec.edgeHash, standSecondaryMassY: sec.upperMassY } : {}),
-          updatedAt: Date.now(),
-        });
-        processorRef.current?.setPostureManual('standing');
-        showWhisper('Standing position saved · dual-camera detection is ready', undefined, 4500);
+        showWhisper(
+          res?.autoReady
+            ? 'Standing view saved · hands-free Sit/Stand active'
+            : 'Standing view saved · now sit down and tap "Save sitting"',
+          undefined,
+          4500
+        );
       }
       const updated = processorRef.current?.getState(
         settingsRef.current,
@@ -1969,7 +2016,7 @@ export function useStillSession({
         setRhythm(updated);
       }
     },
-    [onUpdateCalibration, showWhisper]
+    [showWhisper]
   );
 
   const triggerTestCue = useCallback(() => {
@@ -2109,6 +2156,7 @@ export function useStillSession({
     toggleMeetingMode,
     clearSpeaking,
     setPostureManual,
+    undoAutoPostureSwitch,
     confirmPosturePrompt,
     snoozeCalmingSuggestion,
     markCalmingCompleted,

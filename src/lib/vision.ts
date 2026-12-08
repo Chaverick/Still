@@ -461,24 +461,30 @@ export class LocalVisionEngine {
   }
 
   /**
-   * Samples a lighting-resistant 16x12 background-horizon gradient fingerprint every ~1.5s
-   * so Sit vs. Stand detection works cleanly even when a webcam rises with a standing desk.
+   * Samples a lighting-resistant, person-masked 64-feature background signature every ~1.5s
+   * so Sit vs. Stand detection works hands-free when a webcam rises and falls with a standing desk.
    */
   private sampleBackgroundHash(
     video: HTMLVideoElement | ImageBitmap,
-    nowMs: number
+    nowMs: number,
+    personMask?: {
+      headCenter: { x: number; y: number } | null;
+      eyeSpan: number;
+      leftShoulder?: { x: number; y: number } | null;
+      rightShoulder?: { x: number; y: number } | null;
+    }
   ): number[] | null {
-    if (nowMs - this.lastBgSampleMs < 1500 && this.lastBgHash) {
+    if (nowMs - this.lastBgSampleMs < 1400 && this.lastBgHash) {
       return this.lastBgHash;
     }
     this.lastBgSampleMs = nowMs;
 
     if (!this.bgCanvas) {
       this.bgCanvas = document.createElement('canvas');
-      this.bgCanvas.width = 16;
-      this.bgCanvas.height = 12;
+      this.bgCanvas.width = 32;
+      this.bgCanvas.height = 24;
     }
-    const sample = computeLightingResistantEdgeHash(video, this.bgCanvas);
+    const sample = computeLightingResistantEdgeHash(video, this.bgCanvas, personMask);
     if (sample) {
       this.lastBgHash = sample.edgeHash;
     }
@@ -1066,7 +1072,12 @@ export class LocalVisionEngine {
       mouthOpenRatio,
       smileScore,
       handNearFaceRegion,
-      bgHash: this.sampleBackgroundHash(video, nowMs),
+      bgHash: this.sampleBackgroundHash(video, nowMs, {
+        headCenter: activeFace?.headCenter ?? null,
+        eyeSpan: activeFace?.eyeSpan ?? 0.14,
+        leftShoulder: activePose?.leftShoulder ?? null,
+        rightShoulder: activePose?.rightShoulder ?? null,
+      }),
     };
 
     const headPos = activeFace?.headCenter ?? null;
