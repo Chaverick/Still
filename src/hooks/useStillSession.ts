@@ -39,6 +39,12 @@ const WELCOME_BACK_THRESHOLD_MS = 5 * 60 * 1000;
 const WELCOME_BACK_TOAST_MS = 20_000;
 const BAD_ANGLE_HOLD_MS = 6000;
 const GOOD_ANGLE_CLEAR_MS = 2200;
+const AUTO_RESCAN_COOLDOWN_MS = 45_000;
+const RETURN_RESCAN_AWAY_MS = 20_000;
+
+function isVirtualOrDeskCamera(label: string): boolean {
+  return /desk view|virtual|obs|snap camera|ndi|mmhmm|loom/i.test(label);
+}
 
 export interface WhisperToast {
   id: number;
@@ -247,7 +253,15 @@ export function useStillSession({
     setWhisper(null);
   }, []);
 
-  const refreshCameras = useCallback(async () => {
+  const rescanInFlightRef = useRef(false);
+  const lastAutoRescanMsRef = useRef(0);
+  const knownPhysicalCamIdsRef = useRef<Set<string>>(new Set());
+  const deviceRescanTimerRef = useRef<number | null>(null);
+  const rescanBestCameraRef = useRef<
+    (reason: 'return' | 'device-added' | 'angle-warning' | 'manual') => Promise<void>
+  >(async () => {});
+
+  const refreshCameras = useCallback(async (fromDeviceChange = false) => {
     if (!navigator.mediaDevices?.enumerateDevices) return;
     try {
       const devices = await navigator.mediaDevices.enumerateDevices();
@@ -258,18 +272,45 @@ export function useStillSession({
           label: d.label || `Camera ${idx + 1}`,
         }));
       setAvailableCameras(cams);
+
+      const physicalIds = cams
+        .filter((c) => c.deviceId && !isVirtualOrDeskCamera(c.label))
+        .map((c) => c.deviceId);
+      const prevKnown = knownPhysicalCamIdsRef.current;
+      const addedNewCam =
+        fromDeviceChange &&
+        prevKnown.size > 0 &&
+        physicalIds.some((id) => !prevKnown.has(id));
+      knownPhysicalCamIdsRef.current = new Set(physicalIds);
+
+      if (addedNewCam && runningRef.current && cameraOnRef.current && physicalIds.length >= 2) {
+        if (deviceRescanTimerRef.current) {
+          window.clearTimeout(deviceRescanTimerRef.current);
+        }
+        // Give external USB webcams (e.g. Logitech C930e) ~1.6s to initialize on dock before scoring
+        deviceRescanTimerRef.current = window.setTimeout(() => {
+          deviceRescanTimerRef.current = null;
+          void rescanBestCameraRef.current('device-added');
+        }, 1600);
+      }
     } catch {
       // ignore
     }
   }, []);
 
   useEffect(() => {
-    void refreshCameras();
+    void refreshCameras(false);
     const md = navigator.mediaDevices;
     if (!md?.addEventListener) return;
-    const onChange = () => void refreshCameras();
+    const onChange = () => void refreshCameras(true);
     md.addEventListener('devicechange', onChange);
-    return () => md.removeEventListener('devicechange', onChange);
+    return () => {
+      md.removeEventListener('devicechange', onChange);
+      if (deviceRescanTimerRef.current) {
+        window.clearTimeout(deviceRescanTimerRef.current);
+        deviceRescanTimerRef.current = null;
+      }
+    };
   }, [refreshCameras]);
 
   // Check offline cache status on mount
@@ -661,6 +702,7 @@ export function useStillSession({
     }
 
     // Track stepping away >= 5 minutes -> non-blocking 20-second Welcome Back whisper on return
+    // Also auto-rescan cameras when returning to the desk (>= 20s away) so external webcams take over cleanly
     if (frame.facePresent) {
       if (awaySinceMsRef.current !== null) {
         const awayMs = wallNow - awaySinceMsRef.current;
@@ -669,6 +711,11 @@ export function useStillSession({
             awayMinutes: Math.max(5, Math.round(awayMs / 60_000)),
             reason: 'stepped-away',
           });
+        }
+        if (awayMs >= RETURN_RESCAN_AWAY_MS) {
+          window.setTimeout(() => {
+            void rescanBestCameraRef.current('return');
+          }, 800);
         }
         awaySinceMsRef.current = null;
       }
@@ -725,6 +772,8 @@ export function useStillSession({
             sideLimit: Number(sideLimit.toFixed(2)),
             topDown: Number(frame.topDownStrength.toFixed(2)),
           });
+          // If another physical camera is connected and has a straighter front view, switch automatically
+          void rescanBestCameraRef.current('angle-warning');
         }
       } else {
         badAngleSinceMsRef.current = null;
@@ -1070,22 +1119,27 @@ export function useStillSession({
 
       const scoreVideoFrontFacing = async (
         eng: LocalVisionEngine,
-        vid: HTMLVideoElement
+        vid: HTMLVideoElement,
+        warmupMs = 0
       ): Promise<{ faceFound: boolean; frontScore: number; sideAngle: boolean }> => {
+        if (warmupMs > 0) {
+          await new Promise((r) => window.setTimeout(r, warmupMs));
+        }
         let best = { faceFound: false, frontScore: -1, sideAngle: true };
-        for (let i = 0; i < 3; i++) {
+        for (let i = 0; i < 4; i++) {
           const res = eng.evaluateFrontFacingScore(vid, performance.now());
           if (res.faceFound && res.frontScore > best.frontScore) {
             best = { faceFound: true, frontScore: res.frontScore, sideAngle: res.sideAngle };
           }
-          if (i < 2) {
-            await new Promise((r) => window.setTimeout(r, 95));
+          if (i < 3) {
+            await new Promise((r) => window.setTimeout(r, 110));
           }
         }
         return best;
       };
 
       let stream: MediaStream;
+      let fellBackFromPinned = false;
       try {
         stream = await navigator.mediaDevices.getUserMedia(buildConstraints(desiredDeviceId));
       } catch (err) {
@@ -1093,6 +1147,7 @@ export function useStillSession({
         if (desiredDeviceId) {
           try {
             stream = await navigator.mediaDevices.getUserMedia(buildConstraints(''));
+            fellBackFromPinned = true;
           } catch (fallbackErr) {
             const msg =
               fallbackErr instanceof DOMException && fallbackErr.name === 'NotAllowedError'
@@ -1114,11 +1169,11 @@ export function useStillSession({
       }
 
       // Now that permission is granted, refresh labeled camera list (e.g. Logitech vs MacBook FaceTime)
-      void refreshCameras();
+      void refreshCameras(false);
 
       const video = videoRef.current;
       if (video) {
-        await attachAndWaitForFrame(video, stream, 1500);
+        await attachAndWaitForFrame(video, stream, 1800);
       }
 
       void wakeLockRef.current?.enable();
@@ -1149,16 +1204,19 @@ export function useStillSession({
       }
 
       // Automatic front-facing camera selection:
-      // When in Automatic mode and 2+ cameras are connected (e.g. side MacBook + front Logitech),
-      // inspect each camera briefly and choose the one most directly in front of the user's face!
+      // When in Automatic mode (or after pinned-camera fallback) and 2+ cameras are connected,
+      // inspect each camera briefly (with warm-up for external USB webcams) and pick the straightest front view!
       let autoPickedNotice: string | null = null;
-      if (!desiredDeviceId && video && engineRef.current && navigator.mediaDevices?.enumerateDevices) {
+      if (
+        (!desiredDeviceId || fellBackFromPinned) &&
+        video &&
+        engineRef.current &&
+        navigator.mediaDevices?.enumerateDevices
+      ) {
         try {
           const devices = await navigator.mediaDevices.enumerateDevices();
           const allCams = devices.filter((d) => d.kind === 'videoinput' && d.deviceId);
-          const isVirtualOrDesk = (label: string) =>
-            /desk view|virtual|obs|snap camera|ndi|mmhmm|loom/i.test(label);
-          const physicalCams = allCams.filter((c) => !isVirtualOrDesk(c.label || ''));
+          const physicalCams = allCams.filter((c) => !isVirtualOrDeskCamera(c.label || ''));
           const candidates = (physicalCams.length > 0 ? physicalCams : allCams).slice(0, 4);
 
           if (candidates.length >= 2) {
@@ -1168,12 +1226,12 @@ export function useStillSession({
             const initialLabel = initialTrack?.label || 'Camera 1';
 
             // 1. Score the already-open stream first
-            const initialEval = await scoreVideoFrontFacing(engineRef.current, video);
+            const initialEval = await scoreVideoFrontFacing(engineRef.current, video, 120);
             let bestStream: MediaStream = stream;
             let bestScore = initialEval.faceFound ? initialEval.frontScore : -1;
             let bestLabel = initialLabel;
 
-            // 2. Probe each remaining candidate camera briefly
+            // 2. Probe each remaining candidate camera (generous timeout + exposure settle for external USB webcams)
             for (const cam of candidates) {
               if (cam.deviceId === initialDeviceId) continue;
               let probeStream: MediaStream | null = null;
@@ -1181,9 +1239,9 @@ export function useStillSession({
                 probeStream = await navigator.mediaDevices.getUserMedia(
                   buildConstraints(cam.deviceId)
                 );
-                const ready = await attachAndWaitForFrame(video, probeStream, 900);
+                const ready = await attachAndWaitForFrame(video, probeStream, 1800);
                 if (ready) {
-                  const evalRes = await scoreVideoFrontFacing(engineRef.current, video);
+                  const evalRes = await scoreVideoFrontFacing(engineRef.current, video, 220);
                   const score = evalRes.faceFound ? evalRes.frontScore : -1;
                   if (score > bestScore + 2) {
                     stopStreamQuietly(bestStream);
@@ -1203,7 +1261,7 @@ export function useStillSession({
             }
 
             stream = bestStream;
-            await attachAndWaitForFrame(video, stream, 900);
+            await attachAndWaitForFrame(video, stream, 1200);
             if (bestScore >= 0) {
               autoPickedNotice = `Using ${formatCameraLabel(bestLabel)} · best front view of ${candidates.length} cameras`;
             }
@@ -1383,6 +1441,275 @@ export function useStillSession({
       .catch(() => {});
   }, [status, cameraOn, settings.workContext, settings.dualCameraSitStand]);
 
+  // Seamless live camera rescan: probes other connected physical cameras on a hidden offscreen video
+  // without stopping the session or mini-window, and swaps smoothly if another camera has a straighter front view.
+  const rescanBestCamera = useCallback(
+    async (reason: 'return' | 'device-added' | 'angle-warning' | 'manual' = 'manual') => {
+      const engine = engineRef.current;
+      const video = videoRef.current;
+      if (!runningRef.current || !cameraOnRef.current || !engine?.isReady || !video) return;
+      if (rescanInFlightRef.current) return;
+      if (!navigator.mediaDevices?.enumerateDevices || !navigator.mediaDevices?.getUserMedia) return;
+
+      const currentTrack = streamRef.current?.getVideoTracks()[0];
+      const activeDeviceId = currentTrack?.getSettings?.().deviceId || '';
+      const activeLabel = currentTrack?.label || 'Current camera';
+
+      if (reason !== 'manual') {
+        if (pauseSheetOpenRef.current || stage1FiredRef.current || dwellRef.current > 0.2) return;
+        if (Date.now() - lastAutoRescanMsRef.current < AUTO_RESCAN_COOLDOWN_MS) return;
+        // Respect explicit manual camera choice in Settings IF that pinned camera is currently active
+        const pinnedId = settingsRef.current.selectedCameraId;
+        if (pinnedId && pinnedId === activeDeviceId) return;
+      }
+
+      const stopQuietly = (s: MediaStream | null) => {
+        if (!s) return;
+        for (const t of s.getTracks()) {
+          try {
+            t.stop();
+          } catch {
+            // ignore
+          }
+        }
+      };
+
+      const waitFrame = async (vid: HTMLVideoElement, s: MediaStream, timeoutMs = 1800) => {
+        vid.srcObject = s;
+        vid.muted = true;
+        vid.playsInline = true;
+        try {
+          await vid.play();
+        } catch {
+          // ignore
+        }
+        const t0 = performance.now();
+        while (performance.now() - t0 < timeoutMs) {
+          if (vid.readyState >= 2 && vid.videoWidth > 0 && vid.videoHeight > 0) return true;
+          await new Promise((r) => window.setTimeout(r, 60));
+        }
+        return vid.readyState >= 2 && vid.videoWidth > 0;
+      };
+
+      const scoreCam = async (vid: HTMLVideoElement, warmupMs = 0) => {
+        if (warmupMs > 0) {
+          await new Promise((r) => window.setTimeout(r, warmupMs));
+        }
+        let bestScore = -1;
+        for (let i = 0; i < 4; i++) {
+          const res = engine.evaluateFrontFacingScore(vid, performance.now());
+          if (res.faceFound && res.frontScore > bestScore) {
+            bestScore = res.frontScore;
+          }
+          if (i < 3) {
+            await new Promise((r) => window.setTimeout(r, 110));
+          }
+        }
+        return bestScore;
+      };
+
+      try {
+        const devices = await navigator.mediaDevices.enumerateDevices();
+        const physicalCams = devices
+          .filter((d) => d.kind === 'videoinput' && d.deviceId && !isVirtualOrDeskCamera(d.label || ''))
+          .slice(0, 4);
+
+        if (physicalCams.length < 2) {
+          if (reason === 'manual') {
+            showWhisper('Only one camera detected right now', undefined, 3200);
+          }
+          return;
+        }
+
+        rescanInFlightRef.current = true;
+        if (reason !== 'manual') {
+          lastAutoRescanMsRef.current = Date.now();
+        } else {
+          showWhisper('Checking connected cameras for best front angle…', undefined, 2600);
+        }
+
+        // Briefly release secondary dual-camera stream so USB webcams aren't busy during probe
+        const wasDualActive = Boolean(dualCamRef.current?.isActive);
+        if (wasDualActive) {
+          dualCamRef.current?.stop();
+          await new Promise((r) => window.setTimeout(r, 140));
+        }
+
+        const currentScore =
+          video.readyState >= 2 && video.videoWidth > 0 ? await scoreCam(video, 0) : -1;
+
+        const probeVideo = document.createElement('video');
+        probeVideo.muted = true;
+        probeVideo.playsInline = true;
+
+        let winningStream: MediaStream | null = null;
+        let winningScore = currentScore;
+        let winningLabel = activeLabel;
+
+        try {
+          for (const cam of physicalCams) {
+            if (!runningRef.current || !cameraOnRef.current) break;
+            if (cam.deviceId === activeDeviceId) continue;
+
+            let probeStream: MediaStream | null = null;
+            try {
+              probeStream = await navigator.mediaDevices.getUserMedia({
+                video: {
+                  deviceId: { exact: cam.deviceId },
+                  width: { ideal: 640 },
+                  height: { ideal: 480 },
+                  frameRate: { ideal: 15, max: 30 },
+                },
+                audio: false,
+              });
+              const ready = await waitFrame(probeVideo, probeStream, 1800);
+              if (ready) {
+                const score = await scoreCam(probeVideo, 220);
+                const clearlyBetter =
+                  (currentScore < 0 && score >= 0) || (score >= 0 && score > winningScore + 5);
+                if (clearlyBetter) {
+                  stopQuietly(winningStream);
+                  winningStream = probeStream;
+                  winningScore = score;
+                  winningLabel =
+                    probeStream.getVideoTracks()[0]?.label || cam.label || 'Front camera';
+                  probeStream = null;
+                }
+              }
+            } catch {
+              // Skip busy or sleeping camera
+            } finally {
+              if (probeStream) {
+                stopQuietly(probeStream);
+              }
+            }
+          }
+        } finally {
+          probeVideo.srcObject = null;
+        }
+
+        if (winningStream && runningRef.current && cameraOnRef.current) {
+          // Seamlessly swap the live primary stream without stopping the session or mini-window
+          if (rvfcRef.current !== null && video.cancelVideoFrameCallback) {
+            try {
+              video.cancelVideoFrameCallback(rvfcRef.current);
+            } catch {
+              // ignore
+            }
+            rvfcRef.current = null;
+          }
+          bgImageCaptureRef.current = null;
+          bgGrabInFlightRef.current = false;
+          if (bgBitmapRef.current) {
+            try {
+              bgBitmapRef.current.close();
+            } catch {
+              // ignore
+            }
+            bgBitmapRef.current = null;
+          }
+
+          const oldStream = streamRef.current;
+          streamRef.current = winningStream;
+          stopQuietly(oldStream);
+
+          await waitFrame(video, winningStream, 1200);
+          const newTrack = winningStream.getVideoTracks()[0];
+          if (newTrack) {
+            setDiagnostics((d) => ({
+              ...d,
+              cameraState: newTrack.muted ? 'muted' : 'live',
+              cameraStalled: false,
+              cameraLabel: newTrack.label || winningLabel,
+            }));
+            newTrack.onmute = () => {
+              setDiagnostics((d) => ({ ...d, cameraState: 'muted', cameraStalled: true, fps: 0 }));
+            };
+            newTrack.onunmute = () => {
+              const nowMs = performance.now();
+              lastVideoElAdvanceMsRef.current = nowMs;
+              lastFrameAdvanceMsRef.current = nowMs;
+              setDiagnostics((d) => ({ ...d, cameraState: 'live', cameraStalled: false }));
+            };
+            newTrack.onended = () => {
+              setDiagnostics((d) => ({ ...d, cameraState: 'ended', cameraStalled: true, fps: 0 }));
+            };
+          }
+
+          const swapNow = performance.now();
+          lastVideoTimeRef.current = -1;
+          lastVideoElAdvanceMsRef.current = swapNow;
+          lastFrameAdvanceMsRef.current = swapNow;
+          engine.resetCache();
+          setCameraAngleWarning(null);
+          badAngleSinceMsRef.current = null;
+          goodAngleSinceMsRef.current = null;
+          angleWarningAckedRef.current = false;
+
+          if (typeof video.requestVideoFrameCallback === 'function') {
+            const onVideoFrame = () => {
+              if (!runningRef.current || !cameraOnRef.current) return;
+              const nowMs = performance.now();
+              lastVideoElAdvanceMsRef.current = nowMs;
+              lastFrameAdvanceMsRef.current = nowMs;
+              stepDetection();
+              rvfcRef.current = video.requestVideoFrameCallback?.(onVideoFrame) ?? null;
+            };
+            rvfcRef.current = video.requestVideoFrameCallback(onVideoFrame);
+          }
+
+          appendTelemetry('camera-rescan', `Auto-switched to ${formatCameraLabel(winningLabel)}`, {
+            reason,
+            prevScore: currentScore,
+            nextScore: winningScore,
+          });
+          showWhisper(
+            `Switched to ${formatCameraLabel(winningLabel)} · better front view`,
+            undefined,
+            4500
+          );
+        } else {
+          stopQuietly(winningStream);
+          if (reason === 'manual') {
+            showWhisper(
+              `Staying on ${formatCameraLabel(activeLabel)} · already best angle`,
+              undefined,
+              3400
+            );
+          }
+        }
+
+        // Restart lightweight secondary dual-camera sit/stand monitor on the non-primary physical camera
+        if (
+          runningRef.current &&
+          cameraOnRef.current &&
+          settingsRef.current.workContext === 'desk' &&
+          settingsRef.current.dualCameraSitStand &&
+          secondaryVideoRef.current &&
+          dualCamRef.current
+        ) {
+          const newPrimaryId =
+            streamRef.current?.getVideoTracks()[0]?.getSettings?.().deviceId || '';
+          const otherCam = physicalCams.find((c) => c.deviceId !== newPrimaryId);
+          if (otherCam) {
+            void dualCamRef.current.start(
+              otherCam.deviceId,
+              otherCam.label || 'Second camera',
+              secondaryVideoRef.current
+            );
+          }
+        }
+      } catch {
+        // ignore probe errors gracefully
+      } finally {
+        rescanInFlightRef.current = false;
+      }
+    },
+    [showWhisper, stepDetection]
+  );
+
+  rescanBestCameraRef.current = rescanBestCamera;
+
   // Switch cameras seamlessly (or pass '' to re-scan all cameras and pick the front-facing one)
   const switchCamera = useCallback(
     async (deviceId: string) => {
@@ -1402,7 +1729,7 @@ export function useStillSession({
     return () => window.clearInterval(interval);
   }, [status, flushRhythmSeconds]);
 
-  // Visibility change handler for non-blocking 20-second Welcome Back whisper
+  // Visibility change handler for non-blocking 20-second Welcome Back whisper + optimal camera rescan
   useEffect(() => {
     const onVisibility = () => {
       if (!runningRef.current) return;
@@ -1421,6 +1748,11 @@ export function useStillSession({
               awayMinutes: Math.max(5, Math.round(awayMs / 60_000)),
               reason: 'tab-returned',
             });
+          }
+          if (awayMs >= RETURN_RESCAN_AWAY_MS) {
+            window.setTimeout(() => {
+              void rescanBestCameraRef.current('return');
+            }, 900);
           }
         }
 
@@ -1772,6 +2104,7 @@ export function useStillSession({
     startSession,
     stopSession,
     switchCamera,
+    rescanBestCamera,
     toggleCamera,
     toggleMeetingMode,
     clearSpeaking,
