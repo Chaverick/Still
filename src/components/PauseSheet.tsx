@@ -78,22 +78,26 @@ export function PauseSheet({
     return () => window.clearInterval(repeatTimer);
   }, [open, graceStep, soundEnabled, repeatChimeEnabled, chimeMutedThisAlert]);
 
-  // 60-second HRT countdown -> auto-catch on completion
+  // 60-second HRT countdown -> wall-clock deadline so background-tab throttling never stretches it
   useEffect(() => {
     if (!open || graceStep) return;
+    const deadlineMs = Date.now() + PAUSE_DURATION_SEC * 1000;
+    let completed = false;
     const timer = window.setInterval(() => {
-      setRemainingSec((prev) => {
-        if (prev <= 1) {
-          window.clearInterval(timer);
-          if (soundEnabled) {
-            playSingingBowl('grounding');
-          }
-          onAutoCatch(currentResponse.id);
-          return 0;
+      if (completed) return;
+      const left = Math.max(0, Math.ceil((deadlineMs - Date.now()) / 1000));
+      if (left <= 0) {
+        completed = true;
+        window.clearInterval(timer);
+        if (soundEnabled) {
+          playSingingBowl('grounding');
         }
-        return prev - 1;
-      });
-    }, 1000);
+        onAutoCatch(currentResponse.id);
+        setRemainingSec(0);
+      } else {
+        setRemainingSec(left);
+      }
+    }, 500);
     return () => window.clearInterval(timer);
   }, [open, graceStep, currentResponse.id, onAutoCatch, soundEnabled]);
 

@@ -34,7 +34,8 @@ const TARGET_INTERVAL_MS = 250; // 4 FPS loop
 const HAND_FLICKER_HOLD_MS = 380;
 const CAMERA_STALL_MS = 2600;
 const STAGE1_AUTOCATCH_MS = 5000;
-const AWAY_PAUSE_CALM_MS = 30_000;
+const AWAY_PAUSE_CALM_MS = 120_000;
+const MAX_THROTTLE_CATCHUP_SEC = 180;
 const WELCOME_BACK_THRESHOLD_MS = 5 * 60 * 1000;
 const WELCOME_BACK_TOAST_MS = 20_000;
 const BAD_ANGLE_HOLD_MS = 22_000;
@@ -939,10 +940,9 @@ export function useStillSession({
       lastRhythmTickMsRef.current = wallNow;
       return;
     }
-    const sinceFace = wallNow - lastFaceSeenMsRef.current;
-    if (sinceFace > AWAY_PAUSE_CALM_MS) {
-      lastRhythmTickMsRef.current = wallNow;
-      return;
+    const cur = rhythmRef.current;
+    if (cur.isSpeaking) {
+      lastFaceSeenMsRef.current = wallNow;
     }
     if (lastRhythmTickMsRef.current === 0) {
       lastRhythmTickMsRef.current = wallNow;
@@ -951,12 +951,22 @@ export function useStillSession({
     const elapsedMs = wallNow - lastRhythmTickMsRef.current;
     if (elapsedMs < 1000) return;
 
-    const wholeSec = Math.floor(elapsedMs / 1000);
-    const deltaSec = Math.min(5, wholeSec);
-    lastRhythmTickMsRef.current =
-      wholeSec > 5 ? wallNow : lastRhythmTickMsRef.current + wholeSec * 1000;
+    const sinceFace = wallNow - lastFaceSeenMsRef.current;
+    if (sinceFace > AWAY_PAUSE_CALM_MS) {
+      // Genuine empty chair or laptop sleep (> 3m): stop counting and advance clock
+      if (awaySinceMsRef.current !== null || elapsedMs > MAX_THROTTLE_CATCHUP_SEC * 1000) {
+        lastRhythmTickMsRef.current = wallNow;
+      }
+      return;
+    }
 
-    const cur = rhythmRef.current;
+    const wholeSec = Math.floor(elapsedMs / 1000);
+    const deltaSec = Math.min(MAX_THROTTLE_CATCHUP_SEC, wholeSec);
+    lastRhythmTickMsRef.current =
+      wholeSec > MAX_THROTTLE_CATCHUP_SEC
+        ? wallNow
+        : lastRhythmTickMsRef.current + wholeSec * 1000;
+
     const s = settingsRef.current;
     const talkingOrMeeting = cur.isSpeaking || inMeetingModeRef.current;
     onRhythmSecondRef.current({

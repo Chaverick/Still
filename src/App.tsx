@@ -196,7 +196,7 @@ export function App() {
   // 1-second silent rhythm tick -> updates DaySummary & current 5-minute bucket
   const handleRhythmSecond = useCallback(
     (sample: RhythmTickSample) => {
-      const sec = Math.max(1, Math.min(5, Math.round(sample.elapsedSec ?? 1)));
+      const sec = Math.max(1, Math.min(180, Math.round(sample.elapsedSec ?? 1)));
       updateTodaySummary((cur) => ({
         ...cur,
         calmSeconds: cur.calmSeconds + sec,
