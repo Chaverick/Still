@@ -246,7 +246,7 @@ export const DEFAULT_SETTINGS: StillSettings = {
   checkedAnchors: [],
   // Still Rhythm defaults
   selectedCameraId: '',
-  dualCameraSitStand: true,
+  dualCameraSitStand: false,
   workContext: 'desk',
   restlessnessSuggestionsEnabled: true,
   restlessnessThreshold: 65,
@@ -386,9 +386,23 @@ export function getEmptyBucket(dateKey: string, slotIndex: number): FiveMinBucke
   };
 }
 
+const SINGLE_CAM_HD_MIGRATION_KEY = 'still:migrated-single-cam-hd-v1';
+
 export function loadSettings(): StillSettings {
   const saved = readJson<Partial<StillSettings>>(KEYS.settings, {});
-  return { ...DEFAULT_SETTINGS, ...saved };
+  const merged: StillSettings = { ...DEFAULT_SETTINGS, ...saved };
+  try {
+    if (!window.localStorage.getItem(SINGLE_CAM_HD_MIGRATION_KEY)) {
+      window.localStorage.setItem(SINGLE_CAM_HD_MIGRATION_KEY, '1');
+      if (merged.dualCameraSitStand) {
+        merged.dualCameraSitStand = false;
+        saveSettings(merged);
+      }
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return merged;
 }
 
 export function saveSettings(settings: StillSettings): void {

@@ -281,6 +281,8 @@ export class RhythmSignalProcessor {
     nowWallMs: number,
     options?: {
       pruneOpposite?: boolean;
+      pruneRadius?: number;
+      allowEmptyOpposite?: boolean;
       alsoSeedOpposite?: { primaryBg: number[] | null; secBg: number[] | null };
       incrementConfirmed?: boolean;
     }
@@ -300,12 +302,23 @@ export class RhythmSignalProcessor {
     let sitSec = validSamples(curBank.sitSecondarySamples);
     let standSec = validSamples(curBank.standSecondarySamples);
 
+    const safePrune = (list: number[][], reject: number[] | null | undefined, radius: number): number[][] => {
+      if (list.length === 0) return list;
+      const pruned = pruneConflictingSamples(list, reject, radius);
+      if (pruned.length > 0 || options?.allowEmptyOpposite) return pruned;
+      // Never wipe the last opposite sample during a normal switch — otherwise rooms with subtle
+      // walls ping-pong between 1/0 and 0/1 samples and never unlock hands-free auto-switching!
+      return list;
+    };
+
+    const pruneRadius = options?.pruneRadius ?? 0.08;
+
     if (target === 'sitting') {
       sitSamples = addSampleToBank(sitSamples, primaryBg);
       if (secBg) sitSec = addSampleToBank(sitSec, secBg);
       if (options?.pruneOpposite) {
-        standSamples = pruneConflictingSamples(standSamples, primaryBg, 0.22);
-        if (secBg) standSec = pruneConflictingSamples(standSec, secBg, 0.22);
+        standSamples = safePrune(standSamples, primaryBg, pruneRadius);
+        if (secBg) standSec = safePrune(standSec, secBg, pruneRadius);
       }
       if (options?.alsoSeedOpposite?.primaryBg && standSamples.length === 0) {
         standSamples = addSampleToBank(standSamples, options.alsoSeedOpposite.primaryBg);
@@ -317,8 +330,8 @@ export class RhythmSignalProcessor {
       standSamples = addSampleToBank(standSamples, primaryBg);
       if (secBg) standSec = addSampleToBank(standSec, secBg);
       if (options?.pruneOpposite) {
-        sitSamples = pruneConflictingSamples(sitSamples, primaryBg, 0.22);
-        if (secBg) sitSec = pruneConflictingSamples(sitSec, secBg, 0.22);
+        sitSamples = safePrune(sitSamples, primaryBg, pruneRadius);
+        if (secBg) sitSec = safePrune(sitSec, secBg, pruneRadius);
       }
       if (options?.alsoSeedOpposite?.primaryBg && sitSamples.length === 0) {
         sitSamples = addSampleToBank(sitSamples, options.alsoSeedOpposite.primaryBg);
@@ -364,14 +377,14 @@ export class RhythmSignalProcessor {
    * - ALWAYS saves the live background into the posture the user tapped (even if already selected,
    *   so tapping the active state teaches a new lighting/desk angle!).
    * - Only seeds the previous posture if it had 0 samples AND the user was settled >= 45s
-   *   AND the background genuinely shifted (>= 0.24) — so fixing a wrong startup label NEVER poisons the opposite state.
+   *   AND the background genuinely shifted (>= 0.16) — so fixing a wrong startup label NEVER poisons the opposite state.
    */
   setPostureManual(
     next: PostureState,
     calibration: PostureCalibration,
     onLearn?: (patch: Partial<PostureCalibration>) => void,
     nowWallMs: number = Date.now()
-  ): { autoReady: boolean } {
+  ): { autoReady: boolean; savedSample: boolean } {
     const prev = this.postureState;
     const switched = prev !== next;
 
@@ -381,8 +394,9 @@ export class RhythmSignalProcessor {
       nowWallMs - this.anchorCapturedAtWallMs >= 45_000 &&
       this.currentAnchorBgHash !== null &&
       this.lastPrimaryBgHash !== null &&
-      bgSignatureDistance(this.currentAnchorBgHash, this.lastPrimaryBgHash) >= 0.24;
+      bgSignatureDistance(this.currentAnchorBgHash, this.lastPrimaryBgHash) >= 0.16;
 
+    let savedSample = false;
     if (onLearn && this.lastPrimaryBgHash) {
       const patch = this.buildBankPatch(
         calibration,
@@ -392,6 +406,8 @@ export class RhythmSignalProcessor {
         nowWallMs,
         {
           pruneOpposite: true,
+          pruneRadius: 0.06,
+          allowEmptyOpposite: false,
           incrementConfirmed: switched,
           alsoSeedOpposite: settledPrevLongEnough
             ? {
@@ -402,6 +418,7 @@ export class RhythmSignalProcessor {
         }
       );
       onLearn(patch);
+      savedSample = true;
     }
 
     if (switched) {
@@ -418,7 +435,7 @@ export class RhythmSignalProcessor {
     this.posturePromptCooldownUntilWallMs = nowWallMs + POSTURE_COOLDOWN_AFTER_MANUAL_MS;
     savePostureStretch(this.postureState, this.boutStartWallMs, nowWallMs);
     this.lastPosturePersistWallMs = nowWallMs;
-    return { autoReady: this.autoSitStandReady };
+    return { autoReady: this.autoSitStandReady, savedSample };
   }
 
   /**
@@ -725,6 +742,10 @@ export class RhythmSignalProcessor {
         validSamples(activeBank.standSamples).length >= 1
     );
 
+    if (ub.bgHash) {
+      this.lastPrimaryBgHash = ub.bgHash;
+    }
+
     if (!frame.facePresent || !ub.headCenter) {
       this.aboveThresholdSec = Math.max(0, this.aboveThresholdSec - dtSec * 0.6);
       this.faceTouchActive = false;
@@ -736,9 +757,6 @@ export class RhythmSignalProcessor {
     }
 
     this.lastPrimaryFaceY = ub.headCenter.y;
-    if (ub.bgHash) {
-      this.lastPrimaryBgHash = ub.bgHash;
-    }
 
     // Capture initial anchors once settled after session start
     if (this.currentAnchorBgHash === null && ub.bgHash && this.neutralSamples >= 4) {
@@ -1112,7 +1130,8 @@ export class RhythmSignalProcessor {
         // Mode A: Active camera has learned both Sitting & Standing -> Hands-Free Auto-Switching!
         const sitMatch = minDistToBank(ub.bgHash, sitBank);
         const standMatch = minDistToBank(ub.bgHash, standBank);
-        const sep = Math.max(0.16, clusterSeparation(sitBank, standBank));
+        const rawSep = clusterSeparation(sitBank, standBank);
+        const sep = Math.max(0.08, rawSep);
 
         const dCurrent = this.postureState === 'sitting' ? sitMatch.dist : standMatch.dist;
         const dOpposite = this.postureState === 'sitting' ? standMatch.dist : sitMatch.dist;
@@ -1137,16 +1156,19 @@ export class RhythmSignalProcessor {
         if (hasSecBank && context.secondaryCam) {
           const secSit = minDistToBank(context.secondaryCam.edgeHash, secSitBank);
           const secStand = minDistToBank(context.secondaryCam.edgeHash, secStandBank);
-          const secSep = Math.max(0.16, clusterSeparation(secSitBank, secStandBank));
+          const secSep = Math.max(0.08, clusterSeparation(secSitBank, secStandBank));
           const dSecCur = this.postureState === 'sitting' ? secSit.dist : secStand.dist;
           const dSecOpp = this.postureState === 'sitting' ? secStand.dist : secSit.dist;
           secMargin = (dSecCur - dSecOpp) / secSep;
         }
 
+        const minAbsDelta = rawSep < 0.14 ? 0.032 : 0.04;
+        const requiredMargin = rawSep < 0.14 ? 0.28 : 0.22;
         const strongSingleMatch =
           dOpposite < dCurrent &&
+          dCurrent - dOpposite >= minAbsDelta &&
           dOpposite <= 0.44 &&
-          primaryMargin + shiftBonus >= 0.24;
+          primaryMargin + shiftBonus >= requiredMargin;
 
         const strongDualMatch =
           hasSecBank &&

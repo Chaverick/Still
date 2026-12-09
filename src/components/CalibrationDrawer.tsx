@@ -352,10 +352,10 @@ export function CalibrationDrawer({
           {/* Dual-Camera Sit/Stand Accuracy Toggle */}
           <div className="pinch-filter-row">
             <div className="toggle-copy">
-              <span className="slider-label">Use both cameras for sit/stand accuracy</span>
+              <span className="slider-label">Use 2nd camera for sit/stand (optional)</span>
               <span className="toggle-desc">
-                Quietly cross-checks your second camera at low resolution at your desk so sitting vs.
-                standing changes are detected cleanly and auto-learned from your confirmations.
+                Single-camera room tracking already detects rising desks without touching a second
+                camera. Only turn this on if your second camera stays fixed while your desk moves.
               </span>
             </div>
             <button

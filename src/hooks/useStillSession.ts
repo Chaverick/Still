@@ -1075,15 +1075,15 @@ export function useStillSession({
         video: deviceId
           ? {
               deviceId: { exact: deviceId },
-              width: { ideal: 640 },
-              height: { ideal: 480 },
-              frameRate: { ideal: 15, max: 30 },
+              width: { ideal: 1280 },
+              height: { ideal: 720 },
+              frameRate: { ideal: 30 },
             }
           : {
               facingMode: { ideal: 'user' },
-              width: { ideal: 640 },
-              height: { ideal: 480 },
-              frameRate: { ideal: 15, max: 30 },
+              width: { ideal: 1280 },
+              height: { ideal: 720 },
+              frameRate: { ideal: 30 },
             },
         audio: false,
       });
@@ -1461,7 +1461,14 @@ export function useStillSession({
       const activeLabel = currentTrack?.label || 'Current camera';
 
       if (reason !== 'manual') {
-        if (pauseSheetOpenRef.current || stage1FiredRef.current || dwellRef.current > 0.2) return;
+        if (
+          inMeetingModeRef.current ||
+          pauseSheetOpenRef.current ||
+          stage1FiredRef.current ||
+          dwellRef.current > 0.2
+        ) {
+          return;
+        }
         if (Date.now() - lastAutoRescanMsRef.current < AUTO_RESCAN_COOLDOWN_MS) return;
         // Respect explicit manual camera choice in Settings IF that pinned camera is currently active
         const pinnedId = settingsRef.current.selectedCameraId;
@@ -1561,9 +1568,9 @@ export function useStillSession({
               probeStream = await navigator.mediaDevices.getUserMedia({
                 video: {
                   deviceId: { exact: cam.deviceId },
-                  width: { ideal: 640 },
-                  height: { ideal: 480 },
-                  frameRate: { ideal: 15, max: 30 },
+                  width: { ideal: 1280 },
+                  height: { ideal: 720 },
+                  frameRate: { ideal: 30 },
                 },
                 audio: false,
               });
@@ -1849,15 +1856,17 @@ export function useStillSession({
       if (prev !== next) {
         onPostureSwitchedRef.current(next, 'manual');
         showWhisper(
-          res?.autoReady
-            ? `Switched to ${label} · hands-free Sit/Stand active`
-            : `Switched to ${label} · tap ${otherLabel} once next time to unlock auto-switch`,
+          !res?.savedSample
+            ? `Switched to ${label}`
+            : res.autoReady
+              ? `Switched to ${label} · hands-free Sit/Stand active`
+              : `Switched to ${label} · tap ${otherLabel} once next time to unlock auto-switch`,
           undefined,
           3800
         );
-      } else if (runningRef.current) {
+      } else if (runningRef.current && res?.savedSample) {
         showWhisper(
-          res?.autoReady
+          res.autoReady
             ? `Refreshed ${label} background · hands-free auto-switch active`
             : `Saved ${label} background · tap ${otherLabel} once when you switch to unlock auto`,
           undefined,
