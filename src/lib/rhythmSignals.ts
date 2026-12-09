@@ -43,7 +43,8 @@ interface MotionSample {
 }
 
 const MOTION_WINDOW_MS = 45_000;
-const SUGGEST_SUSTAIN_SEC = 18;
+const SUGGEST_SUSTAIN_SEC = 28;
+const POSTURE_TRANSITION_GRACE_MS = 20_000;
 const SUGGEST_COOLDOWN_MS = 12 * 60 * 1000;
 const FACE_TOUCH_MIN_MS = 450;
 const FACE_TOUCH_COOLDOWN_MS = 3200;
@@ -180,6 +181,7 @@ export class RhythmSignalProcessor {
   private pendingCandidate: { candidate: PostureState; reason: string; sinceMs: number } | null = null;
   private pendingPrompt: PostureChangePrompt | null = null;
   private posturePromptCooldownUntilWallMs = 0;
+  private postureTransitionGraceUntilWallMs = 0;
   private lastPassiveRefreshWallMs = 0;
   private autoSitStandReady = false;
   private lastAutoSwitchUndo: {
@@ -405,6 +407,8 @@ export class RhythmSignalProcessor {
     if (switched) {
       this.postureState = next;
       this.boutStartWallMs = nowWallMs;
+      this.postureTransitionGraceUntilWallMs = nowWallMs + POSTURE_TRANSITION_GRACE_MS;
+      this.aboveThresholdSec = 0;
       this.lastAutoSwitchUndo = null;
     }
     this.captureCurrentAnchors(nowWallMs);
@@ -500,6 +504,8 @@ export class RhythmSignalProcessor {
       this.postureState = next;
       this.postureSource = 'auto';
       this.boutStartWallMs = nowWallMs;
+      this.postureTransitionGraceUntilWallMs = nowWallMs + POSTURE_TRANSITION_GRACE_MS;
+      this.aboveThresholdSec = 0;
       this.captureCurrentAnchors(nowWallMs);
       this.posturePromptCooldownUntilWallMs = nowWallMs + POSTURE_COOLDOWN_AFTER_AUTO_MS;
       savePostureStretch(this.postureState, this.boutStartWallMs, nowWallMs);
@@ -809,21 +815,32 @@ export class RhythmSignalProcessor {
 
     const conversationalPause = context.inMeetingMode || isSpeakingNow;
 
+    const inTransitionGrace = nowWallMs < this.postureTransitionGraceUntilWallMs;
+    const dampenRestlessness = conversationalPause || inTransitionGrace;
+    const isStanding = this.postureState === 'standing';
+
     // 3. Measure micro-fidget kinematics for Restlessness Index
+    //    Standing naturally involves gentle foot-to-foot weight shifts and sway, and dimmer
+    //    evening light adds minor landmark jitter — use posture-aware deadzones & a standing sway cap
+    //    so normal standing movement alone never triggers "you seem a little restless".
+    const headDeadzone = isStanding ? 0.135 : 0.065;
+    const headBurstFloor = isStanding ? 0.29 : 0.19;
+    const shoulderDeadzone = isStanding ? 0.065 : 0.03;
+
     let headSpeed = 0;
     if (this.prevHead && !frame.usingOcclusionCache) {
       const dx = ub.headCenter.x - this.prevHead.x;
       const dy = ub.headCenter.y - this.prevHead.y;
       const normDist = Math.hypot(dx, dy) / Math.max(0.05, frame.eyeSpan);
       const rawSpeed = normDist / Math.max(0.12, dtSec);
-      headSpeed = rawSpeed < 0.035 ? 0 : Math.min(0.85, rawSpeed - 0.035);
+      headSpeed = rawSpeed < headDeadzone ? 0 : Math.min(0.85, rawSpeed - headDeadzone);
     }
     this.prevHead = ub.headCenter;
 
     let shoulderSpeed = 0;
     if (ub.shoulderMidY !== null && this.prevShoulderY !== null) {
       const dy = Math.abs(ub.shoulderMidY - this.prevShoulderY) / Math.max(0.12, dtSec);
-      shoulderSpeed = dy < 0.015 ? 0 : Math.min(0.4, dy - 0.015);
+      shoulderSpeed = dy < shoulderDeadzone ? 0 : Math.min(0.4, dy - shoulderDeadzone);
     }
 
     // Only count hands toward restlessness when drifting near face/neck/brow — NOT open talking gestures!
@@ -832,18 +849,18 @@ export class RhythmSignalProcessor {
 
     this.samples.push({
       t: nowMs,
-      headSpeed: conversationalPause ? 0 : headSpeed,
-      shoulderSpeed: conversationalPause ? 0 : shoulderSpeed,
-      handFidgeting: conversationalPause ? false : handFidgeting,
-      tension: conversationalPause ? 0 : tensionDelta,
-      dampened: conversationalPause,
+      headSpeed: dampenRestlessness ? 0 : headSpeed,
+      shoulderSpeed: dampenRestlessness ? 0 : shoulderSpeed,
+      handFidgeting: dampenRestlessness ? false : handFidgeting,
+      tension: dampenRestlessness ? 0 : tensionDelta,
+      dampened: dampenRestlessness,
     });
     while (this.samples.length > 0 && nowMs - this.samples[0].t > MOTION_WINDOW_MS) {
       this.samples.shift();
     }
 
-    if (conversationalPause) {
-      // Gently settle restlessness while speaking or in a meeting so calls never inflate it
+    if (dampenRestlessness) {
+      // Gently settle restlessness while speaking, in a meeting, or settling after standing up/sitting down
       this.restlessnessEma = this.restlessnessEma * 0.96 + 24 * 0.04;
       this.aboveThresholdSec = Math.max(0, this.aboveThresholdSec - dtSec * 1.5);
     } else if (this.samples.length >= 6) {
@@ -854,20 +871,30 @@ export class RhythmSignalProcessor {
       let tensionSum = 0;
       for (const s of this.samples) {
         headSum += s.headSpeed;
-        if (s.headSpeed > 0.14) headBursts += 1;
+        if (s.headSpeed > headBurstFloor) headBursts += 1;
         shoulderSum += s.shoulderSpeed;
         if (s.handFidgeting) handFrames += 1;
         tensionSum += s.tension;
       }
       const n = this.samples.length;
-      const headComponent = Math.min(44, (headSum / n) * 145 + (headBursts / n) * 28);
-      const shoulderComponent = Math.min(24, (shoulderSum / n) * 260);
-      const handComponent = Math.min(18, (handFrames / n) * 42);
-      const tensionComponent = Math.min(16, (tensionSum / n) * 58);
+      const headComponent = Math.min(
+        isStanding ? 26 : 38,
+        (headSum / n) * (isStanding ? 85 : 115) + (headBursts / n) * (isStanding ? 18 : 24)
+      );
+      const shoulderComponent = Math.min(
+        isStanding ? 14 : 20,
+        (shoulderSum / n) * (isStanding ? 140 : 200)
+      );
+      // Cap combined pure body sway while standing so healthy weight-shifting alone never crosses Restless
+      const motionComponent = isStanding
+        ? Math.min(34, headComponent + shoulderComponent)
+        : headComponent + shoulderComponent;
+      const handComponent = Math.min(20, (handFrames / n) * 44);
+      const tensionComponent = Math.min(18, (tensionSum / n) * 60);
 
       const rawRestless = Math.min(
         100,
-        14 + headComponent + shoulderComponent + handComponent + tensionComponent
+        14 + motionComponent + handComponent + tensionComponent
       );
       this.restlessnessEma = this.restlessnessEma * 0.92 + rawRestless * 0.08;
 
@@ -1205,6 +1232,8 @@ export class RhythmSignalProcessor {
               this.postureState = candidate;
               this.postureSource = 'auto';
               this.boutStartWallMs = nowWallMs;
+              this.postureTransitionGraceUntilWallMs = nowWallMs + POSTURE_TRANSITION_GRACE_MS;
+              this.aboveThresholdSec = 0;
               this.captureCurrentAnchors(nowWallMs);
               this.pendingCandidate = null;
               this.posturePromptCooldownUntilWallMs = nowWallMs + POSTURE_COOLDOWN_AFTER_AUTO_MS;

@@ -205,7 +205,7 @@ export function SettingsView({
             <summary className="streamline-drawer-summary">
               <span>Fine-tune thresholds &amp; windows</span>
               <span className="streamline-drawer-meta tabular">
-                Sit {settings.sitWindowMinutes}m / Stand {settings.standWindowMinutes}m
+                Stand after {settings.sitWindowMinutes}m sitting
               </span>
             </summary>
             <div className="streamline-drawer-body">
@@ -232,7 +232,7 @@ export function SettingsView({
 
                 <label className="slider-row" htmlFor="slider-sit-window">
                   <div className="slider-head">
-                    <span className="slider-label">Gentle sitting window</span>
+                    <span className="slider-label">Stand-up reminder after sitting</span>
                     <span className="slider-value tabular">{settings.sitWindowMinutes} min</span>
                   </div>
                   <input
@@ -244,24 +244,6 @@ export function SettingsView({
                     value={settings.sitWindowMinutes}
                     onChange={(e) =>
                       onUpdateSettings({ sitWindowMinutes: Number(e.target.value) })
-                    }
-                  />
-                </label>
-
-                <label className="slider-row" htmlFor="slider-stand-window">
-                  <div className="slider-head">
-                    <span className="slider-label">Gentle standing window</span>
-                    <span className="slider-value tabular">{settings.standWindowMinutes} min</span>
-                  </div>
-                  <input
-                    id="slider-stand-window"
-                    type="range"
-                    min={10}
-                    max={45}
-                    step={5}
-                    value={settings.standWindowMinutes}
-                    onChange={(e) =>
-                      onUpdateSettings({ standWindowMinutes: Number(e.target.value) })
                     }
                   />
                 </label>

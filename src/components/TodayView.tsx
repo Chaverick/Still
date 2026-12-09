@@ -205,7 +205,8 @@ export function TodayView({
   const targetMins =
     rhythm.postureState === 'sitting' ? settings.sitWindowMinutes : settings.standWindowMinutes;
   const boutPct = Math.min(100, Math.round((boutMins / Math.max(5, targetMins)) * 100));
-  const readyToSwitch = isRunning && boutMins >= Math.max(5, targetMins - 3);
+  const readyToSwitch =
+    isRunning && rhythm.postureState === 'sitting' && boutMins >= Math.max(5, targetMins - 3);
 
   const totalDeskSec = today.sittingSeconds + today.standingSeconds;
   const standPct = totalDeskSec > 0 ? Math.round((today.standingSeconds / totalDeskSec) * 100) : 0;
@@ -740,15 +741,10 @@ export function TodayView({
                         gentle window.
                       </>
                     )
-                  ) : readyToSwitch ? (
-                    <>
-                      Standing <strong className="tabular">{boutMins}m</strong> — nice stretch; sit
-                      whenever you&rsquo;re ready.
-                    </>
                   ) : (
                     <>
-                      Standing <strong className="tabular">{boutMins}m</strong> of {targetMins}m
-                      gentle window.
+                      Standing <strong className="tabular">{boutMins}m</strong>
+                      {boutMins >= 10 ? ' — steady standing stretch.' : ' — nice standing posture.'}
                     </>
                   )}
                 </p>
