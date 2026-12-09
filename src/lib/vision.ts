@@ -1161,7 +1161,7 @@ export class LocalVisionEngine {
     const frontRatio = Math.min(1.05, rawEyeSpan / Math.max(0.04, heightEquivSpan));
     const sideAngle = rawEyeSpan / Math.max(0.04, heightEquivSpan) < 0.82;
     const topDownStrength = computeTopDownStrength(lms, rawEyeSpan, faceHeight, sideAngle);
-    const pitchScore = Math.max(0.25, 1 - topDownStrength * 0.65);
+    const pitchScore = Math.max(0.65, 1 - topDownStrength * 0.25);
 
     // Nose-to-face-edge horizontal symmetry: 1.0 when looking straight at camera, drops sharply at side angles
     const distToLeftImg = Math.abs(noseTip.x - rightEdge.x);
@@ -1182,7 +1182,7 @@ export class LocalVisionEngine {
         : Math.max(0.2, 1 - Math.abs(rawEyeSpan - 0.22) * 2.2);
 
     const frontScore =
-      yawSymmetry * 46 + frontRatio * 22 + pitchScore * 16 + centerScore * 10 + sizeScore * 6;
+      yawSymmetry * 54 + frontRatio * 22 + pitchScore * 8 + centerScore * 10 + sizeScore * 6;
 
     return {
       faceFound: true,

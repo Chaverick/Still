@@ -737,7 +737,7 @@ export function useStillSession({
     if (frame.facePresent && !frame.usingOcclusionCache && !angleWarningAckedRef.current) {
       const cal = calibrationRef.current;
       const DEFAULT_SIDE_LIMIT = 0.44;
-      const DEFAULT_TOPDOWN_LIMIT = 0.56;
+      const DEFAULT_TOPDOWN_LIMIT = 0.84;
       // Saving your normal view can ONLY relax the threshold — never make it stricter than default!
       const sideLimit =
         cal.acceptedYawSymmetry !== null && cal.acceptedYawSymmetry !== undefined
@@ -745,7 +745,7 @@ export function useStillSession({
           : DEFAULT_SIDE_LIMIT;
       const topDownLimit =
         cal.acceptedTopDownStrength !== null && cal.acceptedTopDownStrength !== undefined
-          ? Math.max(DEFAULT_TOPDOWN_LIMIT, Math.min(0.82, cal.acceptedTopDownStrength + 0.16))
+          ? Math.max(DEFAULT_TOPDOWN_LIMIT, Math.min(0.92, cal.acceptedTopDownStrength + 0.16))
           : DEFAULT_TOPDOWN_LIMIT;
 
       const badReason: CameraAngleWarning['reason'] | null = frame.faceEdgeClipped
@@ -784,8 +784,10 @@ export function useStillSession({
             sideLimit: Number(sideLimit.toFixed(2)),
             topDown: Number(frame.topDownStrength.toFixed(2)),
           });
-          // If another physical camera is connected and has a straighter front view, switch automatically
-          void rescanBestCameraRef.current('angle-warning');
+          // Only auto-rescan on steep side angles (never bounce off a front-facing monitor webcam!)
+          if (badReason === 'side') {
+            void rescanBestCameraRef.current('angle-warning');
+          }
         }
       } else {
         badAngleSinceMsRef.current = null;
