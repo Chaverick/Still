@@ -1082,7 +1082,7 @@ export class LocalVisionEngine {
 
     const headPos = activeFace?.headCenter ?? null;
     const faceEdgeClipped = Boolean(
-      headPos && (headPos.x < 0.16 || headPos.x > 0.84 || headPos.y < 0.14 || headPos.y > 0.86)
+      headPos && (headPos.x < 0.1 || headPos.x > 0.9 || headPos.y < 0.08 || headPos.y > 0.92)
     );
 
     return {

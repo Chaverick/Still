@@ -37,8 +37,9 @@ const STAGE1_AUTOCATCH_MS = 5000;
 const AWAY_PAUSE_CALM_MS = 30_000;
 const WELCOME_BACK_THRESHOLD_MS = 5 * 60 * 1000;
 const WELCOME_BACK_TOAST_MS = 20_000;
-const BAD_ANGLE_HOLD_MS = 6000;
+const BAD_ANGLE_HOLD_MS = 22_000;
 const GOOD_ANGLE_CLEAR_MS = 2200;
+const ANGLE_WARN_COOLDOWN_MS = 15 * 60 * 1000;
 const AUTO_RESCAN_COOLDOWN_MS = 45_000;
 const RETURN_RESCAN_AWAY_MS = 20_000;
 
@@ -212,6 +213,7 @@ export function useStillSession({
   const badAngleSinceMsRef = useRef<number | null>(null);
   const goodAngleSinceMsRef = useRef<number | null>(null);
   const angleWarningAckedRef = useRef(false);
+  const lastAngleWarnMsRef = useRef(0);
   const wasSpeakingRef = useRef(false);
   const lastPosturePromptCreatedAtRef = useRef(0);
   const lastZonePoseRef = useRef<HandPoseSnapshot | null>(null);
@@ -731,17 +733,20 @@ export function useStillSession({
       }
     }
 
-    // Proactive camera-angle tip: NEVER pauses brow tracking or alerts — just gently notifies if the angle shifts noticeably worse than your normal view
+    // Proactive camera-angle tip: NEVER pauses brow tracking or alerts — just gently notifies if the angle stays steeply off for 22s+
     if (frame.facePresent && !frame.usingOcclusionCache && !angleWarningAckedRef.current) {
       const cal = calibrationRef.current;
+      const DEFAULT_SIDE_LIMIT = 0.44;
+      const DEFAULT_TOPDOWN_LIMIT = 0.56;
+      // Saving your normal view can ONLY relax the threshold — never make it stricter than default!
       const sideLimit =
         cal.acceptedYawSymmetry !== null && cal.acceptedYawSymmetry !== undefined
-          ? Math.max(0.36, cal.acceptedYawSymmetry - 0.14)
-          : 0.54;
+          ? Math.min(DEFAULT_SIDE_LIMIT, Math.max(0.28, cal.acceptedYawSymmetry - 0.14))
+          : DEFAULT_SIDE_LIMIT;
       const topDownLimit =
         cal.acceptedTopDownStrength !== null && cal.acceptedTopDownStrength !== undefined
-          ? Math.min(0.75, cal.acceptedTopDownStrength + 0.16)
-          : 0.48;
+          ? Math.max(DEFAULT_TOPDOWN_LIMIT, Math.min(0.82, cal.acceptedTopDownStrength + 0.16))
+          : DEFAULT_TOPDOWN_LIMIT;
 
       const badReason: CameraAngleWarning['reason'] | null = frame.faceEdgeClipped
         ? 'edge'
@@ -757,8 +762,10 @@ export function useStillSession({
           badAngleSinceMsRef.current = now;
         } else if (
           !cameraAngleWarningRef.current &&
-          now - badAngleSinceMsRef.current >= BAD_ANGLE_HOLD_MS
+          now - badAngleSinceMsRef.current >= BAD_ANGLE_HOLD_MS &&
+          wallNow - lastAngleWarnMsRef.current >= ANGLE_WARN_COOLDOWN_MS
         ) {
+          lastAngleWarnMsRef.current = wallNow;
           const label =
             badReason === 'top-down'
               ? 'Camera looks angled steeply from above'
