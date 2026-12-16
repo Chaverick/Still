@@ -7,6 +7,7 @@ import {
   getPoseSampleStats,
   loadTelemetry,
 } from '../lib/storage';
+import { getDesktopBannerPermission } from '../lib/visualAlerts';
 import type {
   CameraDeviceOption,
   FrameGeometry,
@@ -295,9 +296,9 @@ export function SettingsView({
                     <span className="rhythm-quiet-tag">Best when muted / no earphones</span>
                   </div>
                   <p className="toggle-desc">
-                    Slides a brief visual banner in the top-right corner over any Mac app — works
-                    even when your speakers are muted. (Glowing orange tab icon &amp; pulsing
-                    mini-window are always on.)
+                    {getDesktopBannerPermission() === 'denied'
+                      ? 'Blocked in Chrome for chaverick.github.io — click the sliders icon left of the URL bar → Notifications → Allow, then toggle this on.'
+                      : 'Slides a brief visual banner in the top-right corner over any Mac app — works even when your speakers are muted. (Glowing orange tab icon & pulsing mini-window are always on.)'}
                   </p>
                 </div>
                 <button

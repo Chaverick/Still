@@ -775,13 +775,19 @@ export function App() {
     const perm = await requestDesktopBannerPermission();
     if (perm === 'granted') {
       updateSettings({ desktopVisualBanner: true });
-      session.showWhisper('Silent visual desktop banners enabled · works even when muted', undefined, 4200);
-    } else if (perm === 'denied') {
+      fireSessionPromptBanner({
+        title: 'Still notifications active',
+        body: 'Sample banner — gentle cues and morning wake prompts will appear right here.',
+        tag: 'still-test-banner',
+        durationMs: 6500,
+      });
+      session.showWhisper('Mac desktop banners enabled · sample notification sent', undefined, 4200);
+    } else if (perm === 'denied' || perm === 'default') {
       updateSettings({ desktopVisualBanner: false });
       session.showWhisper(
-        'Allow Notifications for chaverick.github.io in Chrome site settings to show visual banners',
+        'Allow Notifications for chaverick.github.io: click the sliders icon left of the Chrome URL bar → Notifications → Allow',
         undefined,
-        5200
+        7500
       );
     } else {
       updateSettings({ desktopVisualBanner: false });
