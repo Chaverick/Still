@@ -430,6 +430,31 @@ export function SettingsView({
                   <span className="switch-thumb" />
                 </button>
               </div>
+
+              <div className="toggle-row toggle-row--compact">
+                <div className="toggle-copy">
+                  <div className="toggle-title">
+                    Auto-start on browser open &amp; Mac wake
+                  </div>
+                  <p className="toggle-desc">
+                    Automatically reconnects the camera after Mac sleep, resumes when your browser
+                    reloads, and pops a click-to-start Mac notification if paused overnight.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  id="toggle-auto-resume"
+                  role="switch"
+                  aria-checked={settings.autoResumeOnWake}
+                  aria-label="Toggle automatic start on browser open and Mac wake"
+                  className={`switch ${settings.autoResumeOnWake ? 'switch--on' : ''}`}
+                  onClick={() =>
+                    onUpdateSettings({ autoResumeOnWake: !settings.autoResumeOnWake })
+                  }
+                >
+                  <span className="switch-thumb" />
+                </button>
+              </div>
             </div>
           </section>
 

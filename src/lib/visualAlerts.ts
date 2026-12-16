@@ -159,3 +159,74 @@ export function fireVisualDesktopBanner(
     // ignore browser notification errors
   }
 }
+
+export interface SessionPromptBannerOptions {
+  title: string;
+  body: string;
+  tag?: string;
+  requireInteraction?: boolean;
+  durationMs?: number;
+  onClick?: () => void;
+}
+
+let activePromptBanner: Notification | null = null;
+let activePromptTimer: number | null = null;
+
+/**
+ * Shows an optional macOS/desktop notification when the browser opens or wakes from sleep
+ * so the user can see it auto-started or click once to start/resume watching.
+ */
+export function fireSessionPromptBanner(options: SessionPromptBannerOptions): boolean {
+  if (typeof window === 'undefined' || !('Notification' in window)) return false;
+  if (Notification.permission !== 'granted') return false;
+
+  try {
+    if (activePromptTimer) {
+      window.clearTimeout(activePromptTimer);
+      activePromptTimer = null;
+    }
+    if (activePromptBanner) {
+      try {
+        activePromptBanner.close();
+      } catch {
+        // ignore
+      }
+      activePromptBanner = null;
+    }
+
+    const n = new Notification(options.title, {
+      body: options.body,
+      tag: options.tag ?? 'still-wake-prompt',
+      requireInteraction: Boolean(options.requireInteraction),
+      silent: false,
+      icon: './icons/icon-192.png',
+    });
+
+    n.onclick = () => {
+      try {
+        window.focus();
+      } catch {
+        // ignore
+      }
+      n.close();
+      options.onClick?.();
+    };
+
+    activePromptBanner = n;
+    const ms = options.durationMs ?? (options.requireInteraction ? 30_000 : 7500);
+    if (ms > 0) {
+      activePromptTimer = window.setTimeout(() => {
+        try {
+          n.close();
+        } catch {
+          // ignore
+        }
+        if (activePromptBanner === n) activePromptBanner = null;
+        activePromptTimer = null;
+      }, ms);
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}

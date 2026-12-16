@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { EdgeGlow } from './components/EdgeGlow';
 import { PatternsView } from './components/PatternsView';
@@ -16,7 +16,11 @@ import {
 } from './lib/analytics';
 import { unlockAudio } from './lib/audio';
 import { buildDailyStory } from './lib/patterns';
-import { requestDesktopBannerPermission, setTabAlertVisual } from './lib/visualAlerts';
+import {
+  fireSessionPromptBanner,
+  requestDesktopBannerPermission,
+  setTabAlertVisual,
+} from './lib/visualAlerts';
 import {
   clearAllLocalData,
   createId,
@@ -31,6 +35,7 @@ import {
   loadDismissedSummaryDate,
   loadEvents,
   loadNotes,
+  loadSessionWasActive,
   loadSettings,
   mergeBackupPayload,
   mergeLegacySettings,
@@ -806,6 +811,166 @@ export function App() {
   useEffect(() => {
     if (session.inMeetingMode) trackFeatureExplore('meeting');
   }, [session.inMeetingMode]);
+
+  // Keep latest session status & start callback in refs for wake/load auto-start
+  const sessionStatusRef = useRef(session.status);
+  sessionStatusRef.current = session.status;
+  const startForWakeRef = useRef<() => void>(() => {});
+  startForWakeRef.current = () => {
+    void session.startSession();
+  };
+  const autoStartAttemptedRef = useRef(false);
+
+  // Auto-start on browser load / tab restore when camera permission is already granted
+  // (or fire a 1-click macOS notification prompt if permission/background blocks auto-start).
+  useEffect(() => {
+    if (autoStartAttemptedRef.current) return;
+    autoStartAttemptedRef.current = true;
+    if (!settings.autoResumeOnWake) return;
+
+    const returningUser =
+      loadSessionWasActive() || totalCalmSeconds > 0 || Object.keys(days).length > 0;
+    if (!returningUser) return;
+
+    let cancelled = false;
+    let confirmTimer: number | null = null;
+
+    const timer = window.setTimeout(async () => {
+      if (cancelled || sessionStatusRef.current !== 'idle') return;
+      let camPerm: PermissionState | 'unknown' = 'unknown';
+      try {
+        if (navigator.permissions?.query) {
+          const res = await navigator.permissions.query({
+            name: 'camera' as PermissionName,
+          });
+          camPerm = res.state;
+        }
+      } catch {
+        // Safari/unsupported permissions query
+      }
+
+      if (cancelled || sessionStatusRef.current !== 'idle') return;
+
+      if (camPerm === 'granted') {
+        startForWakeRef.current();
+        confirmTimer = window.setTimeout(() => {
+          if (cancelled) return;
+          if (sessionStatusRef.current === 'running') {
+            fireSessionPromptBanner({
+              title: 'Still started automatically',
+              body: 'Watching locally in the background. Click anytime to open or enable chimes.',
+              tag: 'still-auto-started',
+              durationMs: 6500,
+              onClick: () => unlockAudio(),
+            });
+          } else if (sessionStatusRef.current === 'idle') {
+            fireSessionPromptBanner({
+              title: 'Start Still?',
+              body: 'Click this notification to start watching for today.',
+              tag: 'still-wake-prompt',
+              requireInteraction: true,
+              onClick: () => {
+                unlockAudio();
+                startForWakeRef.current();
+              },
+            });
+          }
+        }, 3000);
+      } else {
+        fireSessionPromptBanner({
+          title: 'Start Still?',
+          body: 'Click this notification to start watching for today.',
+          tag: 'still-wake-prompt',
+          requireInteraction: true,
+          onClick: () => {
+            unlockAudio();
+            startForWakeRef.current();
+          },
+        });
+      }
+    }, 1200);
+
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+      if (confirmTimer !== null) window.clearTimeout(confirmTimer);
+    };
+    // Run once on initial mount with initial persisted state
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  // Idle overnight / Mac-wake watcher: if the tab stays open in idle overnight or through a 15m+ sleep,
+  // auto-start (if it wasn't explicitly paused) or pop a 1-click macOS "Good morning — start Still?" prompt!
+  useEffect(() => {
+    if (session.status !== 'idle' || !settings.autoResumeOnWake) return;
+    let lastTickMs = Date.now();
+    let lastDayKey = getLocalDateKey();
+
+    const checkWake = async () => {
+      const now = Date.now();
+      const elapsedMs = now - lastTickMs;
+      const dayNow = getLocalDateKey(now);
+      const wokeFromSleep = elapsedMs >= 15 * 60 * 1000;
+      const newDay = dayNow !== lastDayKey;
+      lastTickMs = now;
+      lastDayKey = dayNow;
+
+      if ((!wokeFromSleep && !newDay) || sessionStatusRef.current !== 'idle') return;
+
+      let camGranted = false;
+      try {
+        if (navigator.permissions?.query) {
+          const res = await navigator.permissions.query({
+            name: 'camera' as PermissionName,
+          });
+          camGranted = res.state === 'granted';
+        }
+      } catch {
+        // ignore
+      }
+
+      if (sessionStatusRef.current !== 'idle') return;
+
+      if (loadSessionWasActive() && camGranted) {
+        startForWakeRef.current();
+        fireSessionPromptBanner({
+          title: 'Still started automatically',
+          body: 'Welcome back — watching locally in the background.',
+          tag: 'still-auto-started',
+          durationMs: 6500,
+          onClick: () => unlockAudio(),
+        });
+      } else {
+        fireSessionPromptBanner({
+          title: newDay ? 'Good morning — start Still?' : 'Welcome back — start Still?',
+          body: 'Click this notification to start watching for today.',
+          tag: 'still-wake-prompt',
+          requireInteraction: true,
+          onClick: () => {
+            unlockAudio();
+            startForWakeRef.current();
+          },
+        });
+      }
+    };
+
+    const id = window.setInterval(() => {
+      void checkWake();
+    }, 30_000);
+    return () => window.clearInterval(id);
+  }, [session.status, settings.autoResumeOnWake]);
+
+  // Unlock Web Audio automatically on the first interaction after a zero-click auto-start
+  useEffect(() => {
+    if (session.status !== 'running') return;
+    const unlockOnce = () => unlockAudio();
+    window.addEventListener('pointerdown', unlockOnce, { once: true, passive: true });
+    window.addEventListener('keydown', unlockOnce, { once: true, passive: true });
+    return () => {
+      window.removeEventListener('pointerdown', unlockOnce);
+      window.removeEventListener('keydown', unlockOnce);
+    };
+  }, [session.status]);
 
   // Glowing amber tab favicon & title beacon (works even when Mac audio is muted!)
   useEffect(() => {

@@ -70,6 +70,7 @@ export interface StillSettings {
   stage2RepeatChime: boolean;
   desktopVisualBanner: boolean; // silent macOS/desktop visual banner for muted speaker / no earphones
   autoPipOnTabSwitch: boolean;
+  autoResumeOnWake: boolean; // auto-reconnect after Mac sleep & auto-start on browser open when camera is granted
   stage1DwellSec: number; // default 1.2s
   stage2DwellSec: number; // default 2.6s
   zoneScale: number; // multiplier on eye-width normalized halo, default 1.0
@@ -323,6 +324,7 @@ export type TelemetryEventKind =
   | 'posture-prompt'
   | 'posture-confirm'
   | 'camera-rescan'
+  | 'camera-wake-resume'
   | 'session-start';
 
 export interface HandPoseSnapshot {
