@@ -400,9 +400,9 @@ export class LocalVisionEngine {
           },
           runningMode: 'VIDEO',
           numHands: 2,
-          minHandDetectionConfidence: 0.25,
-          minHandPresenceConfidence: 0.25,
-          minTrackingConfidence: 0.25,
+          minHandDetectionConfidence: 0.45,
+          minHandPresenceConfidence: 0.4,
+          minTrackingConfidence: 0.34,
         });
 
         // PoseLandmarker Lite is optional-graceful: if GPU fails for pose alone, fall back to CPU pose
@@ -748,8 +748,12 @@ export class LocalVisionEngine {
     const tdStrength = activeFace?.topDownStrength ?? 0;
     const isTopDown = Boolean(activeFace?.topDownAngle);
 
+    const handednessList = handResult.handedness ?? [];
     for (let h = 0; h < hands.length; h++) {
       const hand = hands[h];
+      const handConf = handednessList[h]?.[0]?.score ?? 1;
+      // Reject low-confidence phantom hand blobs (e.g. hair/glasses/shadows near brow) while keeping real hands
+      if (handConf < 0.48) continue;
       const { pinching, pinchRatio, handSize } = analyzeHandMetrics(hand, aspect);
       const passesPinch = !options.pinchFilterEnabled || pinching;
 
@@ -814,6 +818,7 @@ export class LocalVisionEngine {
                 primaryTipHit: isPrimaryTip,
                 topDownStrength: Number(tdStrength.toFixed(3)),
                 sideAngle: Boolean(activeFace.sideAngle),
+                handConfidence: Number(handConf.toFixed(2)),
                 zoneId: zone.id,
               };
             }

@@ -905,8 +905,10 @@ export function formatTelemetryLog(entries: TelemetryEntry[], limit = 60): strin
         minute: '2-digit',
       });
       const p = s.pose;
+      const confPart =
+        typeof p.handConfidence === 'number' ? ` conf=${p.handConfidence}` : '';
       lines.push(
-        `[${time}] ${s.outcome} | ratio=${p.closestRatio} relY=${p.relYToEye} lat=${p.lateralOutside} pinch=${p.pinchRatio} scale=${p.handToEyeScale} primary=${p.primaryTipHit} td=${p.topDownStrength} side=${p.sideAngle} dwell=${p.dwellSec}s zone=${p.zoneId ?? 'none'}`
+        `[${time}] ${s.outcome} | ratio=${p.closestRatio} relY=${p.relYToEye} lat=${p.lateralOutside} pinch=${p.pinchRatio} scale=${p.handToEyeScale} primary=${p.primaryTipHit} td=${p.topDownStrength} side=${p.sideAngle}${confPart} dwell=${p.dwellSec}s zone=${p.zoneId ?? 'none'}`
       );
     }
   }

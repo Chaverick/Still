@@ -294,6 +294,13 @@ export function PipWindowContent({
                 <button
                   type="button"
                   className="btn btn-subtle btn-xs"
+                  onClick={() => handlePickFalseTag('hands-on-desk')}
+                >
+                  Hands on desk
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-ghost btn-xs"
                   onClick={() => handlePickFalseTag('eye-scratch')}
                 >
                   Eye scratch

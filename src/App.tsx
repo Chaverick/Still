@@ -436,12 +436,14 @@ export function App() {
   const handleTagFalseAlarm = useCallback(
     (reason: FalseAlarmReason, eventId?: string) => {
       const labelMap: Record<FalseAlarmReason, string> = {
+        'hands-on-desk': 'Hands on desk',
         'eye-scratch': 'Eye scratch',
         drinking: 'Drinking',
         ear: 'Ear touch',
         other: 'Other',
       };
       const outcomeMap = {
+        'hands-on-desk': 'fp-hands-on-desk',
         'eye-scratch': 'fp-eye-scratch',
         drinking: 'fp-drinking',
         ear: 'fp-ear',
@@ -579,7 +581,7 @@ export function App() {
   const handlePauseFalseAlarm = useCallback(() => {
     const wasPreview = pauseSheetState.isPreview;
     setPauseSheetState({ open: false, isPreview: false });
-    session.resetDwellState();
+    session.resetDwellState(10_000);
     if (!wasPreview) {
       const dateKey = getLocalDateKey();
       const faId = createId();
@@ -1310,6 +1312,15 @@ export function App() {
           )}
           {session.whisper.falseAlarmEventId && (
             <span className="whisper-tag-group">
+              <button
+                type="button"
+                className="whisper-tag-btn"
+                onClick={() =>
+                  handleTagFalseAlarm('hands-on-desk', session.whisper!.falseAlarmEventId)
+                }
+              >
+                Hands on desk
+              </button>
               <button
                 type="button"
                 className="whisper-tag-btn"
