@@ -38,6 +38,7 @@ const STAGE1_AUTOCATCH_MS = 5000;
 const AWAY_PAUSE_CALM_MS = 120_000;
 const MAX_THROTTLE_CATCHUP_SEC = 180;
 const WELCOME_BACK_THRESHOLD_MS = 5 * 60 * 1000;
+const WELCOME_BACK_MAX_MS = 3 * 60 * 60 * 1000;
 const WELCOME_BACK_TOAST_MS = 20_000;
 const BAD_ANGLE_HOLD_MS = 22_000;
 const GOOD_ANGLE_CLEAR_MS = 2200;
@@ -51,6 +52,27 @@ const MANUAL_RESCAN_SETTLE_MS = 4000;
 
 function isVirtualOrDeskCamera(label: string): boolean {
   return /desk view|virtual|obs|snap camera|ndi|mmhmm|loom/i.test(label);
+}
+
+function isBuiltInLaptopCamera(label: string): boolean {
+  return /macbook|facetime|built-in|integrated|isight|truedepth/i.test(label);
+}
+
+function isExternalPhysicalCamera(label: string): boolean {
+  return Boolean(label.trim()) && !isVirtualOrDeskCamera(label) && !isBuiltInLaptopCamera(label);
+}
+
+async function findPreferredExternalCameraId(): Promise<string> {
+  if (!navigator.mediaDevices?.enumerateDevices) return '';
+  try {
+    const devices = await navigator.mediaDevices.enumerateDevices();
+    const external = devices.find(
+      (d) => d.kind === 'videoinput' && d.deviceId && isExternalPhysicalCamera(d.label || '')
+    );
+    return external?.deviceId || '';
+  } catch {
+    return '';
+  }
 }
 
 export interface WhisperToast {
@@ -202,7 +224,7 @@ export function useStillSession({
   const stage1FiredRef = useRef(false);
   const stage1StartedAtRef = useRef(0);
   const stage1ClearedAtRef = useRef<number | null>(null);
-  const lastFaceSeenMsRef = useRef<number>(Date.now());
+  const lastFaceSeenMsRef = useRef<number>(0);
   const lastRhythmTickMsRef = useRef<number>(0);
   const awaySinceMsRef = useRef<number | null>(null);
   const hiddenAtMsRef = useRef<number | null>(null);
@@ -823,16 +845,17 @@ export function useStillSession({
     if (frame.facePresent) {
       if (awaySinceMsRef.current !== null) {
         const awayMs = wallNow - awaySinceMsRef.current;
-        if (awayMs >= WELCOME_BACK_THRESHOLD_MS) {
+        if (awayMs >= WELCOME_BACK_THRESHOLD_MS && awayMs <= WELCOME_BACK_MAX_MS) {
           triggerWelcomeBackToast({
             awayMinutes: Math.max(5, Math.round(awayMs / 60_000)),
             reason: 'stepped-away',
           });
         }
-        if (awayMs >= RETURN_RESCAN_AWAY_MS) {
+        const activeCamLabel = streamRef.current?.getVideoTracks()[0]?.label || '';
+        if (awayMs >= RETURN_RESCAN_AWAY_MS && !isExternalPhysicalCamera(activeCamLabel)) {
           window.setTimeout(() => {
             void rescanBestCameraRef.current('return');
-          }, 800);
+          }, 2200);
         }
         awaySinceMsRef.current = null;
       }
@@ -1042,17 +1065,28 @@ export function useStillSession({
   }, [stepDetection]);
 
   // Wall-clock rhythm-second flusher driven by both the unthrottled Web Worker heartbeat and
-  // the 1-second backup timer so Chrome background-tab timer throttling never drops recorded minutes.
+  // the 1-second backup timer so Chrome background-tab timer throttling never drops recorded minutes,
+  // while strictly requiring a live camera track, advancing video frames, and a real detected face.
   const flushRhythmSeconds = useCallback(() => {
     const wallNow = Date.now();
     if (!runningRef.current || !cameraOnRef.current || pauseSheetOpenRef.current) {
       lastRhythmTickMsRef.current = wallNow;
       return;
     }
-    const cur = rhythmRef.current;
-    if (cur.isSpeaking) {
-      lastFaceSeenMsRef.current = wallNow;
+
+    const track = streamRef.current?.getVideoTracks()[0];
+    const nowPerf = performance.now();
+    const framesLive =
+      Boolean(track && track.readyState === 'live' && !track.muted) &&
+      lastFrameAdvanceMsRef.current > 0 &&
+      nowPerf - lastFrameAdvanceMsRef.current <= 15_000;
+
+    if (!framesLive || lastFaceSeenMsRef.current === 0) {
+      // Never credit desk time while camera is asleep/stalled or before a real face has been seen
+      lastRhythmTickMsRef.current = wallNow;
+      return;
     }
+
     if (lastRhythmTickMsRef.current === 0) {
       lastRhythmTickMsRef.current = wallNow;
       return;
@@ -1060,21 +1094,23 @@ export function useStillSession({
     const elapsedMs = wallNow - lastRhythmTickMsRef.current;
     if (elapsedMs < 1000) return;
 
-    const sinceFace = wallNow - lastFaceSeenMsRef.current;
-    if (sinceFace > AWAY_PAUSE_CALM_MS) {
-      // Genuine empty chair or laptop sleep (> 3m): stop counting and advance clock
-      if (awaySinceMsRef.current !== null || elapsedMs > MAX_THROTTLE_CATCHUP_SEC * 1000) {
-        lastRhythmTickMsRef.current = wallNow;
-      }
+    // Giant gap (> 3m) means laptop sleep/lid closed — reset clock without crediting sleep time
+    if (elapsedMs > MAX_THROTTLE_CATCHUP_SEC * 1000) {
+      lastRhythmTickMsRef.current = wallNow;
       return;
     }
 
+    const sinceFace = wallNow - lastFaceSeenMsRef.current;
+    if (sinceFace > AWAY_PAUSE_CALM_MS) {
+      // Genuine empty chair: stop counting and always advance clock so nothing accumulates on return
+      lastRhythmTickMsRef.current = wallNow;
+      return;
+    }
+
+    const cur = rhythmRef.current;
     const wholeSec = Math.floor(elapsedMs / 1000);
     const deltaSec = Math.min(MAX_THROTTLE_CATCHUP_SEC, wholeSec);
-    lastRhythmTickMsRef.current =
-      wholeSec > MAX_THROTTLE_CATCHUP_SEC
-        ? wallNow
-        : lastRhythmTickMsRef.current + wholeSec * 1000;
+    lastRhythmTickMsRef.current = lastRhythmTickMsRef.current + wholeSec * 1000;
 
     const s = settingsRef.current;
     const talkingOrMeeting = cur.isSpeaking || inMeetingModeRef.current;
@@ -1268,16 +1304,19 @@ export function useStillSession({
         return vid.readyState >= 2 && vid.videoWidth > 0;
       };
 
+      const preferredExternalId = !desiredDeviceId ? await findPreferredExternalCameraId() : '';
+      const initialDeviceId = desiredDeviceId || preferredExternalId;
+
       let stream: MediaStream;
       let fellBackFromPinned = false;
       try {
-        stream = await navigator.mediaDevices.getUserMedia(buildConstraints(desiredDeviceId));
+        stream = await navigator.mediaDevices.getUserMedia(buildConstraints(initialDeviceId));
       } catch (err) {
-        // If their external Logitech camera is unplugged (e.g. in a meeting room or on bed), fall back smoothly to laptop webcam
-        if (desiredDeviceId) {
+        // If their external Logitech camera is unplugged or busy, fall back smoothly to laptop webcam
+        if (initialDeviceId) {
           try {
             stream = await navigator.mediaDevices.getUserMedia(buildConstraints(''));
-            fellBackFromPinned = true;
+            fellBackFromPinned = Boolean(desiredDeviceId);
           } catch (fallbackErr) {
             const msg =
               fallbackErr instanceof DOMException && fallbackErr.name === 'NotAllowedError'
@@ -1334,11 +1373,12 @@ export function useStillSession({
       }
 
       // Deferred front-facing camera selection:
-      // Don't score cameras the instant Begin is clicked (the user is often looking at a side MacBook
-      // screen to click Begin!). Start watching immediately, then quietly pick the best front camera
-      // once they look back at their primary monitor (~6.5s, or ~1.8s after focus leaves Still).
+      // If we already opened an external desk webcam (e.g. Logitech C930e/C925e), stay put unless
+      // there are multiple external webcams. Only auto-pick from built-in laptop camera -> external!
       let autoPickedNotice: string | null = null;
       let shouldSchedulePostStartPick = false;
+      const openedLabel = stream.getVideoTracks()[0]?.label || '';
+      const openedExternal = isExternalPhysicalCamera(openedLabel);
       if (
         (!desiredDeviceId || fellBackFromPinned) &&
         video &&
@@ -1349,10 +1389,11 @@ export function useStillSession({
           const devices = await navigator.mediaDevices.enumerateDevices();
           const allCams = devices.filter((d) => d.kind === 'videoinput' && d.deviceId);
           const physicalCams = allCams.filter((c) => !isVirtualOrDeskCamera(c.label || ''));
-          if (physicalCams.length >= 2) {
+          const externalCams = physicalCams.filter((c) => isExternalPhysicalCamera(c.label || ''));
+          if ((!openedExternal && externalCams.length >= 1) || externalCams.length >= 2) {
             shouldSchedulePostStartPick = true;
             autoPickedNotice =
-              'Watching · will pick your best camera once you look at your main screen';
+              'Watching · will switch to your external camera once you look at your main screen';
           }
         } catch {
           // ignore
@@ -1414,10 +1455,12 @@ export function useStillSession({
       lastVideoElAdvanceMsRef.current = startNow;
       lastFrameAdvanceMsRef.current = startNow;
       detectCountRef.current = 0;
-      lastFaceSeenMsRef.current = Date.now();
+      // Require an actual detected face before counting desk time (prevents phantom hours on empty chair)
+      lastFaceSeenMsRef.current = 0;
       lastRhythmTickMsRef.current = Date.now();
       awaySinceMsRef.current = null;
       fpsSamplesRef.current = [];
+      rhythmRef.current = { ...rhythmRef.current, isSpeaking: false };
       processorRef.current?.resetSession(calibrationRef.current);
       resetDwellState();
       setCameraAngleWarning(null);
@@ -1668,8 +1711,19 @@ export function useStillSession({
           await new Promise((r) => window.setTimeout(r, 140));
         }
 
+        const activeIsExternal = isExternalPhysicalCamera(activeLabel);
         const currentScore =
           video.readyState >= 2 && video.videoWidth > 0 ? await scoreCam(video, 0) : -1;
+
+        // If we're already on an external desk webcam (e.g. Logitech C930e/C925e) and it sees your face,
+        // never auto-switch back to the built-in MacBook camera (which often scores higher only because
+        // you briefly glanced at the laptop screen to check Still).
+        const otherExternalExists = physicalCams.some(
+          (c) => c.deviceId !== activeDeviceId && isExternalPhysicalCamera(c.label || '')
+        );
+        if (reason !== 'manual' && activeIsExternal && currentScore >= 20 && !otherExternalExists) {
+          return;
+        }
 
         const probeVideo = document.createElement('video');
         probeVideo.muted = true;
@@ -1678,12 +1732,19 @@ export function useStillSession({
         let winningStream: MediaStream | null = null;
         let winningScore = currentScore;
         let winningLabel = activeLabel;
+        let winningIsExternal = activeIsExternal;
         const requiredLead = reason === 'post-start' ? 2 : 5;
 
         try {
           for (const cam of physicalCams) {
             if (!runningRef.current || !cameraOnRef.current) break;
             if (cam.deviceId === activeDeviceId) continue;
+
+            const candidateIsBuiltIn = isBuiltInLaptopCamera(cam.label || '');
+            // Never auto-downgrade from a working external webcam to the built-in laptop camera
+            if (reason !== 'manual' && activeIsExternal && currentScore >= 20 && candidateIsBuiltIn) {
+              continue;
+            }
 
             let probeStream: MediaStream | null = null;
             try {
@@ -1699,15 +1760,35 @@ export function useStillSession({
               const ready = await waitFrame(probeVideo, probeStream, 1800);
               if (ready) {
                 const score = await scoreCam(probeVideo, 220);
-                const clearlyBetter =
-                  (currentScore < 0 && score >= 0) ||
-                  (score >= 0 && score > winningScore + requiredLead);
+                const probeLabel =
+                  probeStream.getVideoTracks()[0]?.label || cam.label || 'Front camera';
+                const probeIsExternal = isExternalPhysicalCamera(probeLabel);
+
+                // Strongly prefer upgrading from built-in laptop camera -> external desk webcam
+                // whenever the external webcam sees a face, and never let a built-in laptop camera
+                // beat an external webcam that sees a face.
+                let clearlyBetter = false;
+                if (reason !== 'manual' && !winningIsExternal && probeIsExternal && score >= 30) {
+                  clearlyBetter = true;
+                } else if (
+                  reason !== 'manual' &&
+                  winningIsExternal &&
+                  winningScore >= 20 &&
+                  !probeIsExternal
+                ) {
+                  clearlyBetter = false;
+                } else {
+                  clearlyBetter =
+                    (currentScore < 0 && score >= 0) ||
+                    (score >= 0 && score > winningScore + requiredLead);
+                }
+
                 if (clearlyBetter) {
                   stopQuietly(winningStream);
                   winningStream = probeStream;
                   winningScore = score;
-                  winningLabel =
-                    probeStream.getVideoTracks()[0]?.label || cam.label || 'Front camera';
+                  winningLabel = probeLabel;
+                  winningIsExternal = probeIsExternal;
                   probeStream = null;
                 }
               }
@@ -1890,6 +1971,8 @@ export function useStillSession({
         wakeReconnectInFlightRef.current = true;
         try {
           const desiredId = settingsRef.current.selectedCameraId;
+          const preferredExternalId = !desiredId ? await findPreferredExternalCameraId() : '';
+          const targetId = desiredId || preferredExternalId;
           const makeConstraints = (deviceId: string): MediaStreamConstraints => ({
             video: deviceId
               ? {
@@ -1909,9 +1992,9 @@ export function useStillSession({
 
           let newStream: MediaStream | null = null;
           try {
-            newStream = await navigator.mediaDevices.getUserMedia(makeConstraints(desiredId));
+            newStream = await navigator.mediaDevices.getUserMedia(makeConstraints(targetId));
           } catch {
-            if (desiredId) {
+            if (targetId) {
               newStream = await navigator.mediaDevices.getUserMedia(makeConstraints(''));
             }
           }
@@ -2003,11 +2086,13 @@ export function useStillSession({
           lastVideoTimeRef.current = -1;
           lastVideoElAdvanceMsRef.current = wakeNow;
           lastFrameAdvanceMsRef.current = wakeNow;
-          lastFaceSeenMsRef.current = wallNow;
+          // Do NOT credit desk time after sleep/wake until an actual face is detected in live frames
+          lastFaceSeenMsRef.current = 0;
           lastRhythmTickMsRef.current = wallNow;
           lastHeartbeatWallMsRef.current = wallNow;
           awaySinceMsRef.current = null;
           wakeRetryCountRef.current = 0;
+          rhythmRef.current = { ...rhythmRef.current, isSpeaking: false };
           engineRef.current?.resetCache();
           void wakeLockRef.current?.enable();
 
@@ -2024,7 +2109,10 @@ export function useStillSession({
           }
 
           void refreshCameras(false);
-          if (!settingsRef.current.selectedCameraId) {
+          if (
+            !settingsRef.current.selectedCameraId &&
+            !isExternalPhysicalCamera(newTrack?.label || '')
+          ) {
             schedulePostStartCameraPick(POST_START_CAM_PICK_MS);
           }
 
@@ -2099,17 +2187,24 @@ export function useStillSession({
         hiddenAtMsRef.current = null;
         if (hiddenAt && !pipActiveRef.current && cameraOnRef.current) {
           const awayMs = Date.now() - hiddenAt;
-          const sinceFaceMs = Date.now() - lastFaceSeenMsRef.current;
-          if (awayMs >= WELCOME_BACK_THRESHOLD_MS && sinceFaceMs >= WELCOME_BACK_THRESHOLD_MS) {
+          const sinceFaceMs =
+            lastFaceSeenMsRef.current > 0 ? Date.now() - lastFaceSeenMsRef.current : 0;
+          if (
+            awayMs >= WELCOME_BACK_THRESHOLD_MS &&
+            awayMs <= WELCOME_BACK_MAX_MS &&
+            sinceFaceMs >= WELCOME_BACK_THRESHOLD_MS &&
+            sinceFaceMs <= WELCOME_BACK_MAX_MS
+          ) {
             triggerWelcomeBackToast({
               awayMinutes: Math.max(5, Math.round(awayMs / 60_000)),
               reason: 'tab-returned',
             });
           }
-          if (awayMs >= RETURN_RESCAN_AWAY_MS) {
+          const activeCamLabel = streamRef.current?.getVideoTracks()[0]?.label || '';
+          if (awayMs >= RETURN_RESCAN_AWAY_MS && !isExternalPhysicalCamera(activeCamLabel)) {
             window.setTimeout(() => {
               void rescanBestCameraRef.current('return');
-            }, 900);
+            }, 2200);
           }
         }
 
