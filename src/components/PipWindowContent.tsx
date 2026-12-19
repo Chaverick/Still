@@ -95,9 +95,6 @@ export function PipWindowContent({
   workContext,
   sitStandGuidanceEnabled,
   postureState,
-  boutSeconds,
-  sitWindowMinutes,
-  standWindowMinutes,
   restlessnessLevel,
   isSpeaking,
   inMeetingMode,
@@ -147,8 +144,8 @@ export function PipWindowContent({
             height: pipWindow.outerHeight,
           };
         }
-        const targetW = Math.max(pipWindow.outerWidth, 356);
-        const targetH = Math.min(720, Math.max(pipWindow.outerHeight + 255, 565));
+        const targetW = Math.max(pipWindow.outerWidth, 336);
+        const targetH = Math.min(620, Math.max(pipWindow.outerHeight + 245, 485));
         pipWindow.resizeTo(targetW, targetH);
       } else if (savedPipSizeRef.current) {
         const { width, height } = savedPipSizeRef.current;
@@ -184,11 +181,6 @@ export function PipWindowContent({
   const topResponse =
     COMPETING_RESPONSES.find((r) => pinnedResponses.includes(r.id)) ?? COMPETING_RESPONSES[0];
 
-  const boutMins = Math.floor(boutSeconds / 60);
-  const targetMins = postureState === 'sitting' ? sitWindowMinutes : standWindowMinutes;
-  const boutPct = Math.min(100, Math.round((boutMins / Math.max(5, targetMins)) * 100));
-  const readyToSwitch = postureState === 'sitting' && boutMins >= Math.max(5, targetMins - 3);
-
   const confirmText = !isRunning
     ? 'Paused'
     : !cameraOn
@@ -196,7 +188,7 @@ export function PipWindowContent({
       : camBroken
         ? 'Cam paused'
         : camActivelyDetecting
-          ? `Live · ${fps.toFixed(0)} FPS`
+          ? `${fps.toFixed(0)} FPS`
           : 'Starting…';
 
   const statusChip = !isRunning
@@ -355,7 +347,7 @@ export function PipWindowContent({
                   className="btn btn-subtle btn-xs"
                   onClick={() => setCameraDrawerWithResize(true)}
                 >
-                  Check view
+                  View
                 </button>
                 <button
                   type="button"
@@ -404,32 +396,74 @@ export function PipWindowContent({
             </div>
           )}
 
+          {isRunning && !cameraDrawerOpen && pendingPosturePrompt && (
+            <div className="pip-confirm-row">
+              <span>
+                {pendingPosturePrompt.candidate === 'standing' ? 'Stood up?' : 'Sat down?'}
+              </span>
+              <div className="pip-confirm-btns">
+                <button
+                  type="button"
+                  className="btn btn-primary btn-xs"
+                  onClick={() => onConfirmPosturePrompt(true)}
+                >
+                  Yes
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-ghost btn-xs"
+                  onClick={() => onConfirmPosturePrompt(false)}
+                >
+                  No
+                </button>
+              </div>
+            </div>
+          )}
+
           {showHeadlineBlock && (
             <div>
-              <h2 className="pip-headline">
-                {camBroken
-                  ? 'Detection paused'
-                  : isGlowing
-                    ? cleanName
-                      ? `${cleanName}, hand near zone · ${dwellSec.toFixed(1)}s`
-                      : `Hand near zone · ${dwellSec.toFixed(1)}s`
-                    : !isRunning
-                      ? 'Session paused'
-                      : !cameraOn
-                        ? 'Camera off'
-                        : faceState === 'away'
-                          ? 'Waiting until you return'
-                          : restlessnessLevel === 'restless' && !inMeetingMode && !isSpeaking
-                            ? 'A quick sigh could help.'
-                            : 'Hands at ease.'}
-              </h2>
-              <div className="dwell-track" style={{ marginTop: 6 }}>
+              <div className="pip-headline-row">
+                <h2 className="pip-headline pip-headline--slim">
+                  {camBroken
+                    ? 'Detection paused'
+                    : isGlowing
+                      ? cleanName
+                        ? `${cleanName}, hand near brow · ${dwellSec.toFixed(1)}s`
+                        : `Hand near brow · ${dwellSec.toFixed(1)}s`
+                      : !isRunning
+                        ? 'Paused'
+                        : !cameraOn
+                          ? 'Camera off'
+                          : faceState === 'away'
+                            ? 'Waiting…'
+                            : restlessnessLevel === 'restless' && !inMeetingMode && !isSpeaking
+                              ? 'A quick sigh could help.'
+                              : 'Hands at ease.'}
+                </h2>
+                <span className="pip-inline-stats tabular">
+                  {formatDuration(calmSeconds)} · {urgesRedirected}
+                </span>
+              </div>
+              <div className="dwell-track" style={{ marginTop: 5 }}>
                 <div className="dwell-fill" style={{ width: `${dwellPct}%` }} />
               </div>
             </div>
           )}
 
-          {/* On-Demand Expandable Silhouette View + Camera Controls (closed by default) */}
+          {compactMode && !showHeadlineBlock && (
+            <div className="pip-compact-stats tabular">
+              <span>
+                Calm <strong>{formatDuration(calmSeconds)}</strong>
+              </span>
+              <span className="pip-compact-dot" aria-hidden="true">
+                ·
+              </span>
+              <span>
+                Caught <strong>{urgesRedirected}</strong>
+              </span>
+            </div>
+          )}
+
           {cameraDrawerOpen && (
             <div className="pip-camera-drawer" role="region" aria-label="Silhouette view and camera switcher">
               <CameraAngleMiniPreview
@@ -468,21 +502,21 @@ export function PipWindowContent({
                   role="switch"
                   aria-checked={cameraOn}
                   disabled={isBusy}
-                  className={`pip-sensor-chip ${cameraOn ? 'pip-sensor-chip--on' : ''}`}
+                  className={`micro-chip ${cameraOn ? 'micro-chip--on' : ''}`}
                   onClick={onToggleCamera}
                 >
-                  <span className="pip-sensor-dot" aria-hidden="true" />
+                  <span className="micro-dot" aria-hidden="true" />
                   {cameraOn ? 'Cam on' : 'Cam off'}
                 </button>
                 {isRunning && cameraOn && availableCameras.length >= 2 && (
-                  <button type="button" className="btn btn-ghost btn-xs" onClick={onRescanBestCamera}>
+                  <button type="button" className="micro-chip" onClick={onRescanBestCamera}>
                     Rescan
                   </button>
                 )}
                 {isRunning && cameraOn && frameGeometry?.facePresent && (
                   <button
                     type="button"
-                    className="btn btn-ghost btn-xs"
+                    className="micro-chip"
                     onClick={onAcknowledgeCameraAngle}
                   >
                     Save angle
@@ -499,130 +533,55 @@ export function PipWindowContent({
             </div>
           )}
 
-          {compactMode && !cameraDrawerOpen && (
-            <div className="pip-compact-stats tabular">
-              <span>
-                Calm <strong>{formatDuration(calmSeconds)}</strong>
-              </span>
-              <span className="pip-compact-dot" aria-hidden="true">
-                ·
-              </span>
-              <span>
-                Redirected <strong>{urgesRedirected}</strong>
-              </span>
-            </div>
-          )}
-
-          {!cameraDrawerOpen && workContext === 'desk' && sitStandGuidanceEnabled && (
-            <div className="pip-posture-strip">
-              <div className="pip-posture-head">
-                <div className="segmented segmented--mini posture-segmented" role="group" aria-label="Desk position">
-                  <button
-                    type="button"
-                    className={`segmented-btn ${postureState === 'sitting' ? 'segmented-btn--active segmented-btn--sit' : ''}`}
-                    onClick={() => onTogglePosture('sitting')}
-                  >
-                    Sit
-                  </button>
-                  <button
-                    type="button"
-                    className={`segmented-btn ${postureState === 'standing' ? 'segmented-btn--active segmented-btn--stand' : ''}`}
-                    onClick={() => onTogglePosture('standing')}
-                  >
-                    Stand
-                  </button>
-                </div>
-                <span className={readyToSwitch ? 'pip-posture-ready tabular' : 'pip-posture-calm tabular'}>
-                  {postureState === 'standing'
-                    ? `Standing · ${boutMins}m`
-                    : readyToSwitch
-                      ? `${boutMins}m · Stand soon`
-                      : `Sitting · ${boutMins}m / ${targetMins}m`}
-                </span>
-              </div>
-
-              {isRunning && pendingPosturePrompt ? (
-                <div className="pip-confirm-row">
-                  <span>
-                    {pendingPosturePrompt.candidate === 'standing' ? 'Stood up?' : 'Sat down?'}
-                  </span>
-                  <div className="pip-confirm-btns">
-                    <button
-                      type="button"
-                      className="btn btn-primary btn-xs"
-                      onClick={() => onConfirmPosturePrompt(true)}
-                    >
-                      Yes
-                    </button>
-                    <button
-                      type="button"
-                      className="btn btn-ghost btn-xs"
-                      onClick={() => onConfirmPosturePrompt(false)}
-                    >
-                      No
-                    </button>
-                  </div>
-                </div>
-              ) : (
-                <div className="rhythm-bar-track rhythm-bar-track--visible">
-                  <div
-                    className={`rhythm-bar-fill ${readyToSwitch ? 'rhythm-bar-fill--warm' : ''}`}
-                    style={{ width: `${boutMins === 0 ? 0 : Math.max(6, boutPct)}%` }}
-                  />
-                </div>
-              )}
-            </div>
-          )}
-
-          {!compactMode && !cameraDrawerOpen && (
-            <div className="pip-metrics">
-              <div>
-                <span className="pip-metric-label">Calm</span>
-                <span className="pip-metric-val tabular">{formatDuration(calmSeconds)}</span>
-              </div>
-              <div>
-                <span className="pip-metric-label">Redirected</span>
-                <span className="pip-metric-val tabular">{urgesRedirected}</span>
-              </div>
-            </div>
-          )}
-
-          {/* Unified Mini Control Dock (Camera-only: Camera + Silhouette · Desk/Away · Pause · Meeting · 60s Sigh) */}
-          <div className="pip-control-dock" role="region" aria-label="Mini-window controls">
-            <div className="pip-dock-row pip-dock-row--sensors">
+          {/* Tiny, Boxless Power-User Toggle Strip (Camera-only: Cam · Sit/Stand · Desk/Away + Pause · Meeting · Sigh) */}
+          <div className="pip-cmd-strip" role="region" aria-label="Quick toggles">
+            <div className="pip-cmd-row">
               <button
                 type="button"
-                className={`pip-sensor-chip pip-sensor-chip--cam ${cameraOn ? 'pip-sensor-chip--on' : ''} ${cameraDrawerOpen ? 'pip-sensor-chip--open' : ''}`}
+                className={`micro-chip ${cameraOn ? 'micro-chip--on' : ''} ${cameraDrawerOpen ? 'micro-chip--open' : ''}`}
                 aria-expanded={cameraDrawerOpen}
-                title="Open live silhouette view & camera controls"
+                title={`${shortCameraName} — click for live silhouette & camera switcher`}
                 onClick={toggleCameraDrawer}
               >
-                <span className="pip-sensor-dot" aria-hidden="true" />
-                <span className="pip-sensor-name">{shortCameraName}</span>
-                <span className="pip-sensor-caret" aria-hidden="true">
+                <span className="micro-dot" aria-hidden="true" />
+                <span>Cam</span>
+                <span className="micro-caret" aria-hidden="true">
                   {cameraDrawerOpen ? '▴' : '▾'}
                 </span>
               </button>
 
+              {workContext === 'desk' && sitStandGuidanceEnabled && (
+                <button
+                  type="button"
+                  className={`micro-chip ${postureState === 'standing' ? 'micro-chip--on' : ''}`}
+                  title={postureState === 'sitting' ? 'Switch to Standing' : 'Switch to Sitting'}
+                  onClick={() =>
+                    onTogglePosture(postureState === 'sitting' ? 'standing' : 'sitting')
+                  }
+                >
+                  <span>{postureState === 'standing' ? 'Stand' : 'Sit'}</span>
+                </button>
+              )}
+
               <button
                 type="button"
-                className={`pip-sensor-chip ${workContext === 'portable' ? 'pip-sensor-chip--warm' : ''}`}
-                title={workContext === 'desk' ? 'Switch to Away mode' : 'Switch to At desk mode'}
+                className={`micro-chip ${workContext === 'portable' ? 'micro-chip--warm' : ''}`}
+                title={workContext === 'desk' ? 'Switch to Away' : 'Switch to Desk'}
                 onClick={() => onUpdateWorkContext(workContext === 'desk' ? 'portable' : 'desk')}
               >
                 <span>{workContext === 'desk' ? 'Desk' : 'Away'}</span>
               </button>
             </div>
 
-            <div className="pip-controls pip-controls--triple">
+            <div className="pip-cmd-row pip-cmd-row--actions">
               {isRunning ? (
-                <button type="button" className="btn btn-subtle btn-xs pip-action-btn" onClick={onStop}>
+                <button type="button" className="micro-chip micro-chip--action" onClick={onStop}>
                   Pause
                 </button>
               ) : (
                 <button
                   type="button"
-                  className="btn btn-primary btn-xs pip-action-btn"
+                  className="micro-chip micro-chip--action micro-chip--primary"
                   disabled={isBusy}
                   onClick={onStart}
                 >
@@ -632,8 +591,8 @@ export function PipWindowContent({
               {isRunning && isSpeaking && !inMeetingMode ? (
                 <button
                   type="button"
-                  className="btn btn-xs pip-action-btn btn-subtle"
-                  title="Auto-detected speaking — click if you're not talking"
+                  className="micro-chip micro-chip--action micro-chip--on"
+                  title="Auto-detected speaking — click to clear"
                   onClick={onClearSpeaking}
                 >
                   Speaking ✕
@@ -641,7 +600,7 @@ export function PipWindowContent({
               ) : (
                 <button
                   type="button"
-                  className={`btn btn-xs pip-action-btn ${inMeetingMode ? 'btn-subtle' : 'btn-ghost'}`}
+                  className={`micro-chip micro-chip--action ${inMeetingMode ? 'micro-chip--warm' : ''}`}
                   aria-pressed={inMeetingMode}
                   onClick={onToggleMeetingMode}
                 >
@@ -650,14 +609,14 @@ export function PipWindowContent({
               )}
               <button
                 type="button"
-                className={`btn btn-xs pip-action-btn ${
+                className={`micro-chip micro-chip--action ${
                   restlessnessLevel === 'restless' && !inMeetingMode && !isSpeaking
-                    ? 'btn-primary'
-                    : 'btn-ghost'
+                    ? 'micro-chip--primary'
+                    : ''
                 }`}
                 onClick={() => setPacerOpen(true)}
               >
-                60s Sigh
+                Sigh
               </button>
             </div>
           </div>

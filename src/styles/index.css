@@ -218,9 +218,9 @@ button {
 }
 
 .top-header-inner {
-  max-width: 720px;
+  max-width: 920px;
   margin: 0 auto;
-  padding: 14px 24px;
+  padding: 14px 28px;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -310,16 +310,16 @@ button {
 
 .main-column {
   width: 100%;
-  max-width: 720px;
+  max-width: 920px;
   margin: 0 auto;
-  padding: 40px 24px 24px;
+  padding: 36px 28px 24px;
   flex: 1;
 }
 
 .view-stack {
   display: flex;
   flex-direction: column;
-  gap: 44px;
+  gap: 36px;
 }
 
 /* ==========================================================================
@@ -329,20 +329,20 @@ button {
 .hero-section {
   display: flex;
   flex-direction: column;
-  align-items: flex-start;
+  align-items: stretch;
   gap: 14px;
-  padding-top: 8px;
+  padding-top: 6px;
 }
 
 .hero-headline {
   margin: 0;
   font-family: var(--font-serif);
-  font-size: clamp(2rem, 4.6vw, 2.85rem);
+  font-size: clamp(2rem, 4.2vw, 2.7rem);
   font-weight: 400;
   line-height: 1.16;
   letter-spacing: -0.02em;
   color: var(--ink);
-  max-width: 18ch;
+  max-width: 26ch;
 }
 
 .hero-subline {
@@ -5092,6 +5092,313 @@ input[type='range'] {
     padding-top: 2px;
   }
 }
+
+/* ==========================================================================
+   Power-User Single-Row Boxless Command Strip & Micro-Chips (Homepage + PiP)
+   ========================================================================== */
+
+.cmd-bar-wrap {
+  width: 100%;
+  margin-top: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.cmd-strip {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 7px 10px;
+  padding: 2px 0;
+}
+
+.cmd-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.cmd-sep {
+  width: 1px;
+  height: 16px;
+  background: var(--border-strong);
+  opacity: 0.7;
+  flex-shrink: 0;
+}
+
+.cmd-status {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11.5px;
+  color: var(--ink-muted);
+  white-space: nowrap;
+}
+
+.cmd-status-cam {
+  color: var(--ink-secondary);
+  font-weight: 500;
+}
+
+.cmd-drawer {
+  padding: 14px;
+  border-radius: var(--radius-md);
+  background: var(--surface);
+  border: 1px solid var(--border-strong);
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  animation: dockDrawerIn 160ms ease-out;
+}
+
+.cmd-drawer .angle-mini-preview {
+  margin: 0;
+  background: color-mix(in srgb, var(--surface-canvas) 65%, var(--surface));
+}
+
+/* Tiny Tactile On/Off Micro-Chips (shared between Homepage & Mini-Window) */
+.micro-chip {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  height: 26px;
+  padding: 0 9px;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--border);
+  background: transparent;
+  color: var(--ink-secondary);
+  font-size: 11.5px;
+  font-weight: 500;
+  line-height: 1;
+  white-space: nowrap;
+  cursor: pointer;
+  transition:
+    border-color 140ms ease,
+    background-color 140ms ease,
+    color 140ms ease,
+    transform 100ms ease;
+}
+
+.micro-chip--md {
+  height: 28px;
+  padding: 0 11px;
+  font-size: 12px;
+}
+
+.micro-chip:hover:not(:disabled) {
+  border-color: var(--border-strong);
+  background: var(--surface-hover);
+  color: var(--ink);
+}
+
+.micro-chip:active:not(:disabled) {
+  transform: scale(0.975);
+}
+
+.micro-chip:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.micro-chip--on {
+  border-color: color-mix(in srgb, var(--sage) 44%, var(--border));
+  background: color-mix(in srgb, var(--sage-soft) 68%, transparent);
+  color: var(--ink);
+}
+
+.micro-chip--on .micro-dot {
+  background: var(--sage);
+}
+
+.micro-chip--open {
+  border-color: color-mix(in srgb, var(--sage) 64%, var(--border));
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--sage) 24%, transparent);
+}
+
+.micro-chip--warm {
+  border-color: color-mix(in srgb, var(--accent) 44%, var(--border));
+  background: color-mix(in srgb, var(--accent-soft) 72%, transparent);
+  color: var(--ink);
+}
+
+.micro-chip--warm .micro-dot {
+  background: var(--accent);
+}
+
+.micro-chip--primary {
+  border-color: var(--accent);
+  background: var(--accent);
+  color: #FAF9F5;
+}
+
+.micro-chip--primary:hover:not(:disabled) {
+  background: var(--accent-hover);
+  border-color: var(--accent-hover);
+  color: #FAF9F5;
+}
+
+.micro-chip--action {
+  flex: 1;
+  min-width: 0;
+  padding: 0 6px;
+}
+
+.micro-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: color-mix(in srgb, var(--ink-muted) 45%, transparent);
+  flex-shrink: 0;
+  transition: background-color 140ms ease;
+}
+
+.micro-caret {
+  font-size: 9px;
+  opacity: 0.72;
+}
+
+.micro-auto-badge {
+  font-size: 9.5px;
+  font-weight: 600;
+  color: var(--sage);
+  background: var(--sage-soft);
+  border-radius: 4px;
+  padding: 1px 4px;
+  line-height: 1.1;
+}
+
+/* Split Cam Chip: Left toggles camera on/off, Right opens silhouette & switcher */
+.micro-split {
+  display: inline-flex;
+  align-items: center;
+  height: 28px;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--border);
+  background: transparent;
+  overflow: hidden;
+  transition: border-color 140ms ease, background-color 140ms ease;
+}
+
+.micro-split:hover {
+  border-color: var(--border-strong);
+}
+
+.micro-split--on {
+  border-color: color-mix(in srgb, var(--sage) 44%, var(--border));
+  background: color-mix(in srgb, var(--sage-soft) 68%, transparent);
+}
+
+.micro-split--on .micro-dot {
+  background: var(--sage);
+}
+
+.micro-split-main,
+.micro-split-aux {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 100%;
+  border: none;
+  background: transparent;
+  color: var(--ink-secondary);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background-color 130ms ease, color 130ms ease;
+}
+
+.micro-split-main {
+  padding: 0 8px 0 10px;
+}
+
+.micro-split--on .micro-split-main {
+  color: var(--ink);
+}
+
+.micro-split-aux {
+  padding: 0 9px 0 7px;
+}
+
+.micro-split-main:hover:not(:disabled),
+.micro-split-aux:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--ink) 5%, transparent);
+  color: var(--ink);
+}
+
+.micro-split-aux--open {
+  background: color-mix(in srgb, var(--sage) 18%, transparent);
+  color: var(--ink);
+}
+
+.micro-split-div {
+  width: 1px;
+  height: 14px;
+  background: var(--border-strong);
+  flex-shrink: 0;
+}
+
+/* Slim Desk Balance Line inside Unified Rhythm Card */
+.rhythm-band--slim {
+  padding: 13px 18px;
+}
+
+/* Ultra-Compact Mini-Window Layout */
+.pip-headline-row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.pip-headline--slim {
+  font-size: 17px;
+  line-height: 1.2;
+}
+
+.pip-inline-stats {
+  font-size: 11px;
+  color: var(--ink-muted);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.pip-cmd-strip {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding-top: 6px;
+  border-top: 1px solid var(--border);
+}
+
+.pip-cmd-row {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.pip-cmd-row .micro-chip {
+  flex: 1;
+  min-width: 0;
+  padding: 0 6px;
+}
+
+.pip-cmd-row--actions {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 5px;
+}
+
+@media (max-width: 720px) {
+  .cmd-status {
+    margin-left: 0;
+    width: 100%;
+    padding-top: 2px;
+  }
+}
+
 
 
 

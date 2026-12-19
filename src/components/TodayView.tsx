@@ -203,13 +203,7 @@ export function TodayView({
     return 'One click starts local camera awareness — eyebrows, restlessness, and sit/stand desk rhythm.';
   })();
 
-  // Sit vs. Stand stretch progress
-  const boutMins = Math.floor(rhythm.boutSeconds / 60);
-  const targetMins =
-    rhythm.postureState === 'sitting' ? settings.sitWindowMinutes : settings.standWindowMinutes;
-  const boutPct = Math.min(100, Math.round((boutMins / Math.max(5, targetMins)) * 100));
-  const readyToSwitch =
-    isRunning && rhythm.postureState === 'sitting' && boutMins >= Math.max(5, targetMins - 3);
+  // Sit vs. Stand daily split (kept quiet; bout duration tracked internally for Patterns)
 
   const totalDeskSec = today.sittingSeconds + today.standingSeconds;
   const standPct = totalDeskSec > 0 ? Math.round((today.standingSeconds / totalDeskSec) * 100) : 0;
@@ -459,21 +453,21 @@ export function TodayView({
       )}
 
       {/* =====================================================================
-          LAYER 1: Quiet Hero + Unified Control Dock
+          LAYER 1: Quiet Hero + Single-Row Boxless Power-User Command Strip
           ===================================================================== */}
       <section className="hero-section" aria-label="Session status">
         <TypewriterHeadline text={headline} />
         {subline && <p className="hero-subline">{subline}</p>}
 
-        <div className="control-dock" role="region" aria-label="Session and camera controls">
-          {/* Row 1: Session · Mini-window · Desk/Away · Meeting */}
-          <div className="control-dock-row">
-            <div className="control-dock-group">
+        <div className="cmd-bar-wrap" role="region" aria-label="Power-user controls">
+          <div className="cmd-strip">
+            {/* Session & Mini-Window */}
+            <div className="cmd-group">
               {!isRunning ? (
                 <button
                   type="button"
                   id="btn-session-toggle"
-                  className="btn btn-primary btn-sm"
+                  className="micro-chip micro-chip--primary micro-chip--md"
                   disabled={isBusy}
                   onClick={onStart}
                 >
@@ -482,14 +476,14 @@ export function TodayView({
                     : status === 'loading-models'
                       ? 'Loading…'
                       : status === 'choosing-camera'
-                        ? 'Finding camera…'
-                        : 'Begin session'}
+                        ? 'Camera…'
+                        : 'Begin'}
                 </button>
               ) : (
                 <button
                   type="button"
                   id="btn-session-toggle"
-                  className="btn btn-subtle btn-sm"
+                  className="micro-chip micro-chip--md"
                   onClick={onStop}
                 >
                   Pause
@@ -500,98 +494,49 @@ export function TodayView({
                 <button
                   type="button"
                   id="btn-toggle-pip"
-                  className={`btn btn-sm ${pipActive ? 'btn-subtle' : 'btn-ghost'}`}
-                  title="Floats a compact Still remote in the corner over other tabs and apps"
+                  className={`micro-chip micro-chip--md ${pipActive ? 'micro-chip--on' : ''}`}
+                  title="Float compact Still remote over other apps"
                   onClick={onTogglePiP}
                 >
-                  {pipActive ? 'Close mini' : 'Mini-window'}
+                  {pipActive ? 'Mini on' : 'Mini'}
                 </button>
               )}
             </div>
 
-            <div className="control-dock-group">
-              <div className="segmented segmented--compact" role="group" aria-label="Where you are working">
-                <button
-                  type="button"
-                  className={`segmented-btn ${settings.workContext === 'desk' ? 'segmented-btn--active' : ''}`}
-                  onClick={() => onUpdateSettings({ workContext: 'desk' })}
-                >
-                  At desk
-                </button>
-                <button
-                  type="button"
-                  className={`segmented-btn ${settings.workContext === 'portable' ? 'segmented-btn--active' : ''}`}
-                  onClick={() => onUpdateSettings({ workContext: 'portable' })}
-                >
-                  Away
-                </button>
-              </div>
+            <span className="cmd-sep" aria-hidden="true" />
 
-              {isRunning && rhythm.isSpeaking && !inMeetingMode ? (
-                <button
-                  type="button"
-                  id="btn-clear-speaking"
-                  className="meeting-pill meeting-pill--compact meeting-pill--speaking"
-                  title="Auto-detected speaking — click if you're not talking to clear for 20s"
-                  onClick={onClearSpeaking}
-                >
-                  <span className="meeting-pill-dot" aria-hidden="true" />
-                  Speaking · ✕
-                </button>
-              ) : (
-                <button
-                  type="button"
-                  id="btn-meeting-toggle"
-                  className={`meeting-pill meeting-pill--compact ${
-                    inMeetingMode ? 'meeting-pill--active' : ''
-                  }`}
-                  aria-pressed={inMeetingMode}
-                  title="Pauses restlessness during listen-only meetings (talking is also detected automatically)"
-                  onClick={onToggleMeetingMode}
-                >
-                  <span className="meeting-pill-dot" aria-hidden="true" />
-                  {inMeetingMode ? 'In meeting' : 'Meeting'}
-                </button>
-              )}
-            </div>
-          </div>
-
-          {/* Row 2: Camera (Toggle + Live Silhouette/Switch Drawer) · Quiet FPS Status */}
-          <div className="control-dock-row control-dock-row--sensors">
-            <div className="control-dock-group">
-              <div className={`camera-control-pill ${cameraOn ? 'camera-control-pill--on' : ''}`}>
+            {/* Camera Sensor (on/off + inline silhouette/switcher) */}
+            <div className="cmd-group">
+              <div className={`micro-split ${cameraOn ? 'micro-split--on' : ''}`}>
                 <button
                   type="button"
                   id="btn-switch-camera"
                   role="switch"
                   aria-checked={cameraOn}
                   disabled={isBusy}
-                  className="camera-control-toggle"
-                  title={cameraOn ? `Turn ${shortCameraName} off` : `Turn ${shortCameraName} on`}
+                  className="micro-split-main"
+                  title={`${shortCameraName} — click to turn ${cameraOn ? 'off' : 'on'}`}
                   onClick={onToggleCamera}
                 >
-                  <span className="camera-control-name">{shortCameraName}</span>
-                  <span className="sensor-mini-switch" aria-hidden="true">
-                    <span className="sensor-mini-thumb" />
-                  </span>
+                  <span className="micro-dot" aria-hidden="true" />
+                  <span>Cam</span>
                 </button>
-                <span className="camera-control-divider" aria-hidden="true" />
+                <span className="micro-split-div" aria-hidden="true" />
                 <button
                   type="button"
                   id="btn-toggle-camera-drawer"
-                  className={`camera-control-view-btn ${cameraDrawerOpen ? 'camera-control-view-btn--open' : ''}`}
+                  className={`micro-split-aux ${cameraDrawerOpen ? 'micro-split-aux--open' : ''}`}
                   aria-expanded={cameraDrawerOpen}
-                  title="Open live outline view & camera switcher"
+                  title={`Live silhouette & switch camera (${shortCameraName})`}
                   onClick={() => setCameraDrawerOpen((open) => !open)}
                 >
                   <svg
-                    className="camera-control-eye"
                     viewBox="0 0 16 16"
-                    width="13"
-                    height="13"
+                    width="12"
+                    height="12"
                     fill="none"
                     stroke="currentColor"
-                    strokeWidth="1.45"
+                    strokeWidth="1.5"
                     strokeLinecap="round"
                     strokeLinejoin="round"
                     aria-hidden="true"
@@ -599,16 +544,85 @@ export function TodayView({
                     <path d="M1.5 8s2.4-4 6.5-4 6.5 4 6.5 4-2.4 4-6.5 4-6.5-4-6.5-4Z" />
                     <circle cx="8" cy="8" r="1.9" />
                   </svg>
-                  <span>{cameraDrawerOpen ? 'Hide' : 'View'}</span>
-                  <span className="camera-control-caret" aria-hidden="true">
+                  <span className="micro-caret" aria-hidden="true">
                     {cameraDrawerOpen ? '▴' : '▾'}
                   </span>
                 </button>
               </div>
             </div>
 
+            <span className="cmd-sep" aria-hidden="true" />
+
+            {/* Modes & Posture: Desk/Away · Sit/Stand · Meeting/Speaking */}
+            <div className="cmd-group">
+              <button
+                type="button"
+                className={`micro-chip micro-chip--md ${settings.workContext === 'portable' ? 'micro-chip--warm' : ''}`}
+                title={
+                  settings.workContext === 'desk'
+                    ? 'At desk — click to switch to Away'
+                    : 'Away — click to switch to At desk'
+                }
+                onClick={() =>
+                  onUpdateSettings({
+                    workContext: settings.workContext === 'desk' ? 'portable' : 'desk',
+                  })
+                }
+              >
+                <span>{settings.workContext === 'desk' ? 'Desk' : 'Away'}</span>
+              </button>
+
+              {settings.workContext === 'desk' && settings.sitStandGuidanceEnabled && (
+                <button
+                  type="button"
+                  id="btn-posture-toggle"
+                  className={`micro-chip micro-chip--md ${rhythm.postureState === 'standing' ? 'micro-chip--on' : ''}`}
+                  title={
+                    rhythm.postureState === 'sitting'
+                      ? `Sitting${rhythm.autoSitStandReady ? ' (Auto active)' : ''} — click to switch to Standing`
+                      : `Standing${rhythm.autoSitStandReady ? ' (Auto active)' : ''} — click to switch to Sitting`
+                  }
+                  onClick={() =>
+                    onSetPostureManual(rhythm.postureState === 'sitting' ? 'standing' : 'sitting')
+                  }
+                >
+                  <span>{rhythm.postureState === 'standing' ? 'Stand' : 'Sit'}</span>
+                  {isRunning && rhythm.autoSitStandReady && (
+                    <span className="micro-auto-badge" aria-hidden="true">
+                      A
+                    </span>
+                  )}
+                </button>
+              )}
+
+              {isRunning && rhythm.isSpeaking && !inMeetingMode ? (
+                <button
+                  type="button"
+                  id="btn-clear-speaking"
+                  className="micro-chip micro-chip--md micro-chip--on"
+                  title="Auto-detected speaking — click to clear for 20s"
+                  onClick={onClearSpeaking}
+                >
+                  <span className="micro-dot" aria-hidden="true" />
+                  <span>Speaking ✕</span>
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  id="btn-meeting-toggle"
+                  className={`micro-chip micro-chip--md ${inMeetingMode ? 'micro-chip--warm' : ''}`}
+                  aria-pressed={inMeetingMode}
+                  title="Pauses restlessness during listen-only meetings"
+                  onClick={onToggleMeetingMode}
+                >
+                  <span className="micro-dot" aria-hidden="true" />
+                  <span>{inMeetingMode ? 'In meeting' : 'Meeting'}</span>
+                </button>
+              )}
+            </div>
+
             {isRunning && (
-              <div className="control-dock-meta tabular">
+              <div className="cmd-status tabular">
                 <span
                   className={`dock-live-dot ${
                     !cameraOn || diagnostics.cameraStalled
@@ -619,22 +633,22 @@ export function TodayView({
                   }`}
                   aria-hidden="true"
                 />
+                <span className="cmd-status-cam">{shortCameraName}</span>
                 <span>
                   {!cameraOn
-                    ? 'Camera off'
+                    ? '· Off'
                     : diagnostics.cameraStalled
-                      ? 'Camera paused'
+                      ? '· Paused'
                       : diagnostics.faceState === 'away'
-                        ? 'Waiting for face'
-                        : `${diagnostics.fps > 0 ? `${diagnostics.fps.toFixed(0)} FPS` : 'Live'}`}
+                        ? '· Away'
+                        : `· ${diagnostics.fps > 0 ? `${diagnostics.fps.toFixed(0)} FPS` : 'Live'}`}
                 </span>
               </div>
             )}
           </div>
 
-          {/* On-Demand Expandable Silhouette View + Camera Switcher Drawer (closed by default) */}
           {cameraDrawerOpen && (
-            <div className="control-dock-drawer" role="region" aria-label="Live silhouette and camera controls">
+            <div className="cmd-drawer" role="region" aria-label="Live silhouette and camera controls">
               <CameraAngleMiniPreview
                 frameGeometry={frameGeometry}
                 warningReason={cameraAngleWarning?.reason ?? null}
@@ -669,21 +683,13 @@ export function TodayView({
 
                 <div className="dock-drawer-actions">
                   {isRunning && cameraOn && availableCameras.length >= 2 && (
-                    <button
-                      type="button"
-                      className="btn btn-subtle btn-xs"
-                      onClick={onRescanBestCamera}
-                    >
+                    <button type="button" className="micro-chip micro-chip--md" onClick={onRescanBestCamera}>
                       Rescan best
                     </button>
                   )}
                   {isRunning && cameraOn && frameGeometry?.facePresent && (
-                    <button
-                      type="button"
-                      className="btn btn-subtle btn-xs"
-                      onClick={onAcknowledgeCameraAngle}
-                    >
-                      Save desk angle
+                    <button type="button" className="micro-chip micro-chip--md" onClick={onAcknowledgeCameraAngle}>
+                      Save angle
                     </button>
                   )}
                   <button
@@ -838,72 +844,9 @@ export function TodayView({
           (Desk Position + Voice Comfort dB + Quiet Background Signals)
           ===================================================================== */}
       <section className="unified-rhythm-card" aria-label="Live daily rhythm">
-        {/* Band 1: Desk Sitting vs. Standing (Desk mode only) */}
+        {/* Band 1: Quiet Sit/Stand daily balance (controls live in the top command strip; bout window kept internal) */}
         {settings.workContext === 'desk' && settings.sitStandGuidanceEnabled && (
-          <div className="rhythm-band">
-            <div className="rhythm-band-head">
-              <div className="rhythm-band-title-col">
-                <div className="rhythm-label-row">
-                  <span className="section-label">Desk rhythm</span>
-                  {rhythm.dualCameraActive && (
-                    <span className="rhythm-quiet-tag">2 cameras</span>
-                  )}
-                  {isRunning && rhythm.autoSitStandReady && (
-                    <span
-                      className="rhythm-quiet-tag"
-                      title="Hands-free Sit/Stand switching is active for this camera"
-                    >
-                      Auto
-                    </span>
-                  )}
-                </div>
-                <p className="rhythm-band-sub">
-                  {!isRunning ? (
-                    <>
-                      Currently <strong>{rhythm.postureState === 'standing' ? 'Standing' : 'Sitting'}</strong> · quiet sit &amp; stand balance.
-                    </>
-                  ) : rhythm.postureState === 'sitting' ? (
-                    readyToSwitch ? (
-                      <>
-                        Sitting <strong className="tabular">{boutMins}m</strong> — good moment to
-                        stand at a natural pause.
-                      </>
-                    ) : (
-                      <>
-                        Sitting <strong className="tabular">{boutMins}m</strong> of {targetMins}m
-                        gentle window.
-                      </>
-                    )
-                  ) : (
-                    <>
-                      Standing <strong className="tabular">{boutMins}m</strong>
-                      {boutMins >= 10 ? ' — steady standing stretch.' : ' — nice standing posture.'}
-                    </>
-                  )}
-                </p>
-              </div>
-
-              <div className="segmented posture-segmented" role="group" aria-label="Current desk position">
-                <button
-                  type="button"
-                  id="btn-posture-sitting"
-                  className={`segmented-btn ${rhythm.postureState === 'sitting' ? 'segmented-btn--active segmented-btn--sit' : ''}`}
-                  onClick={() => onSetPostureManual('sitting')}
-                >
-                  Sitting
-                </button>
-                <button
-                  type="button"
-                  id="btn-posture-standing"
-                  className={`segmented-btn ${rhythm.postureState === 'standing' ? 'segmented-btn--active segmented-btn--stand' : ''}`}
-                  onClick={() => onSetPostureManual('standing')}
-                >
-                  Standing
-                </button>
-              </div>
-            </div>
-
-            {/* Rare, gentle dual-camera posture change confirmation bar */}
+          <div className="rhythm-band rhythm-band--slim">
             {isRunning && rhythm.pendingPosturePrompt && (
               <div className="posture-confirm-bar" role="status" aria-live="polite">
                 <span className="posture-confirm-text">
@@ -935,17 +878,11 @@ export function TodayView({
               </div>
             )}
 
-            {isRunning && (
-              <div className="rhythm-bar-track">
-                <div
-                  className={`rhythm-bar-fill ${readyToSwitch ? 'rhythm-bar-fill--warm' : ''}`}
-                  style={{ width: `${Math.max(4, boutPct)}%` }}
-                />
-              </div>
-            )}
-
             <div className="rhythm-split-meta tabular">
               <span>
+                <span className="section-label" style={{ marginRight: 10 }}>
+                  Desk balance
+                </span>
                 Stand <strong>{formatShortDuration(today.standingSeconds)}</strong>
                 {totalDeskSec >= 60 ? ` (${standPct}%)` : ''} · Sit{' '}
                 <strong>{formatShortDuration(today.sittingSeconds)}</strong>
