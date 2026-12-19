@@ -3,7 +3,13 @@ import type { CameraAngleWarning, FrameGeometry, Point2D } from '../types';
 
 interface CameraAngleMiniPreviewProps {
   frameGeometry: FrameGeometry | null;
-  warningReason: CameraAngleWarning['reason'];
+  warningReason?: CameraAngleWarning['reason'] | null;
+  compact?: boolean;
+  isRunning?: boolean;
+  cameraOn?: boolean;
+  fps?: number;
+  handsCount?: number;
+  onAcknowledgeCameraAngle?: () => void;
 }
 
 function drawMirroredPoly(
@@ -26,12 +32,20 @@ function drawMirroredPoly(
 
 export function CameraAngleMiniPreview({
   frameGeometry,
-  warningReason,
+  warningReason = null,
+  compact = false,
+  isRunning = true,
+  cameraOn = true,
+  fps = 0,
+  handsCount = 0,
+  onAcknowledgeCameraAngle,
 }: CameraAngleMiniPreviewProps) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
 
   const liveAligned = Boolean(
-    frameGeometry &&
+    isRunning &&
+      cameraOn &&
+      frameGeometry &&
       frameGeometry.facePresent &&
       !frameGeometry.faceEdgeClipped &&
       !frameGeometry.sideAngle &&
@@ -44,7 +58,8 @@ export function CameraAngleMiniPreview({
     const ctx = canvas.getContext('2d');
     if (!ctx) return;
 
-    const styles = getComputedStyle(document.documentElement);
+    const rootEl = canvas.ownerDocument?.documentElement ?? document.documentElement;
+    const styles = getComputedStyle(rootEl);
     const bg = styles.getPropertyValue('--surface-canvas').trim() || '#F4F1EA';
     const inkMuted = styles.getPropertyValue('--ink-muted').trim() || '#8A867E';
     const accent = styles.getPropertyValue('--accent').trim() || '#C96442';
@@ -80,8 +95,8 @@ export function CameraAngleMiniPreview({
     ctx.stroke();
     ctx.restore();
 
-    if (!frameGeometry || !frameGeometry.facePresent) {
-      // Gentle placeholder wireframe when face is momentarily away
+    if (!isRunning || !cameraOn || !frameGeometry || !frameGeometry.facePresent) {
+      // Gentle placeholder wireframe when paused or face is momentarily away
       ctx.save();
       ctx.strokeStyle = inkMuted;
       ctx.globalAlpha = 0.28;
@@ -91,7 +106,7 @@ export function CameraAngleMiniPreview({
       ctx.stroke();
 
       ctx.strokeStyle = accent;
-      ctx.globalAlpha = 0.45;
+      ctx.globalAlpha = 0.42;
       ctx.lineWidth = 3;
       ctx.lineCap = 'round';
       ctx.beginPath();
@@ -137,7 +152,7 @@ export function CameraAngleMiniPreview({
     ctx.save();
     drawMirroredPoly(ctx, frameGeometry.faceOval, w, h, true);
     ctx.strokeStyle = liveAligned ? sage : accent;
-    ctx.globalAlpha = frameGeometry.usingOcclusionCache ? 0.3 : 0.62;
+    ctx.globalAlpha = frameGeometry.usingOcclusionCache ? 0.3 : 0.65;
     ctx.lineWidth = 2.25;
     if (frameGeometry.usingOcclusionCache) ctx.setLineDash([5, 5]);
     ctx.stroke();
@@ -146,7 +161,7 @@ export function CameraAngleMiniPreview({
     // Eye outlines
     ctx.save();
     ctx.strokeStyle = inkMuted;
-    ctx.globalAlpha = 0.42;
+    ctx.globalAlpha = 0.44;
     ctx.lineWidth = 1.75;
     drawMirroredPoly(ctx, frameGeometry.leftEye, w, h, true);
     ctx.stroke();
@@ -164,11 +179,11 @@ export function CameraAngleMiniPreview({
       ctx.lineCap = 'round';
       ctx.lineWidth = Math.max(12, haloPx * 2);
       ctx.strokeStyle = frameGeometry.handInZone ? accent : sage;
-      ctx.globalAlpha = frameGeometry.handInZone ? 0.25 : 0.16;
+      ctx.globalAlpha = frameGeometry.handInZone ? 0.28 : 0.16;
       ctx.stroke();
 
       ctx.lineWidth = 2.5;
-      ctx.globalAlpha = frameGeometry.handInZone ? 0.92 : 0.72;
+      ctx.globalAlpha = frameGeometry.handInZone ? 0.94 : 0.74;
       ctx.stroke();
       ctx.restore();
     }
@@ -179,30 +194,86 @@ export function CameraAngleMiniPreview({
       const fy = tip.y * h;
       ctx.save();
       ctx.fillStyle = tip.inZone ? accent : inkMuted;
-      ctx.globalAlpha = tip.inZone ? 0.95 : 0.65;
+      ctx.globalAlpha = tip.inZone ? 0.95 : 0.7;
       ctx.beginPath();
-      ctx.arc(fx, fy, tip.inZone ? 6 : 4, 0, Math.PI * 2);
+      ctx.arc(fx, fy, tip.inZone ? 6 : 4.5, 0, Math.PI * 2);
       ctx.fill();
       ctx.restore();
     }
-  }, [frameGeometry, liveAligned]);
+  }, [cameraOn, frameGeometry, isRunning, liveAligned]);
 
-  const statusText = !frameGeometry || !frameGeometry.facePresent
-    ? 'Move into view to see your outline'
-    : liveAligned
-      ? 'Centered · angle looks great'
-      : warningReason === 'edge' || frameGeometry.faceEdgeClipped
-        ? 'Outline is near the edge — shift slightly toward center'
-        : warningReason === 'top-down' || frameGeometry.topDownAngle
-          ? 'Camera is angled from above — tilt slightly lower if you can'
-          : 'Outline looks turned off to the side — angle slightly straighter';
+  const statusText = !isRunning
+    ? 'Start your session to preview live outline tracking'
+    : !cameraOn
+      ? 'Camera is turned off'
+      : !frameGeometry || !frameGeometry.facePresent
+        ? 'Move into view to see your outline'
+        : frameGeometry.handInZone
+          ? 'Hand detected inside watched zone'
+          : liveAligned
+            ? 'Centered · tracking cleanly'
+            : warningReason === 'edge' || frameGeometry.faceEdgeClipped
+              ? 'Near the edge — shift slightly toward center'
+              : warningReason === 'top-down' || frameGeometry.topDownAngle
+                ? 'Angled slightly from above — still tracking'
+                : 'Slightly off-center — angle straighter if needed';
+
+  const badgeLabel = !isRunning
+    ? 'Paused'
+    : !cameraOn
+      ? 'Camera off'
+      : !frameGeometry || !frameGeometry.facePresent
+        ? 'Waiting for face'
+        : frameGeometry.handInZone
+          ? 'Hand in zone'
+          : liveAligned
+            ? 'Aligned'
+            : 'Live outline';
+
+  const liveReadout =
+    isRunning && cameraOn
+      ? `${fps > 0 ? `${fps.toFixed(0)} FPS` : 'Live'} · ${handsCount} ${handsCount === 1 ? 'hand' : 'hands'}`
+      : 'Outline only';
+
+  if (compact) {
+    return (
+      <div
+        className="angle-mini-preview angle-mini-preview--compact"
+        onClick={(e) => e.stopPropagation()}
+        role="region"
+        aria-label="Live silhouette tracking view"
+      >
+        <div className="angle-mini-canvas-wrap angle-mini-canvas-wrap--compact">
+          <canvas
+            ref={canvasRef}
+            width={520}
+            height={300}
+            className="angle-mini-canvas"
+          />
+          <span
+            className={`angle-mini-badge ${
+              liveAligned
+                ? 'angle-mini-badge--ok'
+                : !isRunning || !cameraOn
+                  ? 'angle-mini-badge--muted'
+                  : 'angle-mini-badge--warn'
+            }`}
+          >
+            {badgeLabel}
+          </span>
+          <span className="angle-mini-readout tabular">{liveReadout}</span>
+        </div>
+        <p className="angle-mini-compact-status">{statusText}</p>
+      </div>
+    );
+  }
 
   return (
     <div
       className="angle-mini-preview"
       onClick={(e) => e.stopPropagation()}
       role="region"
-      aria-label="Live outline alignment view"
+      aria-label="Live silhouette alignment view"
     >
       <div className="angle-mini-canvas-wrap">
         <canvas
@@ -213,17 +284,22 @@ export function CameraAngleMiniPreview({
         />
         <span
           className={`angle-mini-badge ${
-            liveAligned ? 'angle-mini-badge--ok' : 'angle-mini-badge--warn'
+            liveAligned
+              ? 'angle-mini-badge--ok'
+              : !isRunning || !cameraOn
+                ? 'angle-mini-badge--muted'
+                : 'angle-mini-badge--warn'
           }`}
         >
-          {liveAligned ? 'Aligned' : 'Live outline'}
+          {badgeLabel}
         </span>
+        <span className="angle-mini-readout tabular">{liveReadout}</span>
       </div>
       <div className="angle-mini-meta">
         <p className="angle-mini-status">{statusText}</p>
         <p className="angle-mini-hint">
-          Abstract outline only — no camera video shown. Center inside the dashed guide, or tap{' '}
-          <strong>My camera is fine</strong> to keep this desk view.
+          Abstract outline only — no raw video shown. Raise a hand near your brow to test live
+          detection{onAcknowledgeCameraAngle ? ', or save this as your normal desk view.' : '.'}
         </p>
       </div>
     </div>

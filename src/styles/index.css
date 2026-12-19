@@ -4659,6 +4659,441 @@ input[type='range'] {
   }
 }
 
+/* ==========================================================================
+   Unified Control Dock (Homepage) + Expandable Silhouette & Camera Drawer
+   ========================================================================== */
+
+.control-dock {
+  margin-top: 20px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  box-shadow: var(--shadow-sm);
+  overflow: hidden;
+  transition: border-color 180ms ease;
+}
+
+.control-dock:hover {
+  border-color: var(--border-strong);
+}
+
+.control-dock-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px 14px;
+  padding: 12px 14px;
+}
+
+.control-dock-row--sensors {
+  border-top: 1px solid var(--border);
+  background: color-mix(in srgb, var(--bg-subtle) 58%, var(--surface));
+  padding: 10px 14px;
+}
+
+.control-dock-group {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.control-dock-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--ink-muted);
+}
+
+.dock-live-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  flex-shrink: 0;
+}
+
+.dock-live-dot--live {
+  background: var(--sage);
+  box-shadow: 0 0 0 3px var(--sage-soft);
+}
+
+.dock-live-dot--warn {
+  background: var(--accent);
+  box-shadow: 0 0 0 3px var(--accent-soft);
+}
+
+.dock-live-dot--muted {
+  background: var(--ink-muted);
+  opacity: 0.55;
+}
+
+/* Combined Camera Toggle + Live Outline View Pill */
+.camera-control-pill {
+  display: inline-flex;
+  align-items: center;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--border);
+  background: var(--surface);
+  overflow: hidden;
+  transition: border-color 160ms ease, background-color 160ms ease;
+}
+
+.camera-control-pill:hover {
+  border-color: var(--border-strong);
+}
+
+.camera-control-pill--on {
+  border-color: color-mix(in srgb, var(--sage) 40%, var(--border));
+  background: color-mix(in srgb, var(--sage-soft) 52%, var(--surface));
+}
+
+.camera-control-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 5px 10px 5px 12px;
+  border: none;
+  background: transparent;
+  color: var(--ink-secondary);
+  font-size: 12.5px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: color 140ms ease;
+}
+
+.camera-control-pill--on .camera-control-toggle {
+  color: var(--ink);
+}
+
+.camera-control-pill--on .sensor-mini-switch {
+  background: var(--sage);
+}
+
+.camera-control-pill--on .sensor-mini-thumb {
+  transform: translateX(11px);
+}
+
+.camera-control-name {
+  max-width: 150px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.camera-control-divider {
+  width: 1px;
+  height: 16px;
+  background: var(--border-strong);
+  flex-shrink: 0;
+}
+
+.camera-control-view-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 5px 11px 5px 9px;
+  border: none;
+  background: transparent;
+  color: var(--ink-secondary);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background-color 140ms ease, color 140ms ease;
+}
+
+.camera-control-view-btn:hover {
+  background: color-mix(in srgb, var(--ink) 5%, transparent);
+  color: var(--ink);
+}
+
+.camera-control-view-btn--open {
+  background: color-mix(in srgb, var(--sage) 16%, transparent);
+  color: var(--ink);
+}
+
+.camera-control-eye {
+  flex-shrink: 0;
+  opacity: 0.85;
+}
+
+.camera-control-caret {
+  font-size: 10px;
+  opacity: 0.72;
+}
+
+/* Expandable Inline Camera & Silhouette Drawer inside Homepage Control Dock */
+.control-dock-drawer {
+  border-top: 1px solid var(--border);
+  background: color-mix(in srgb, var(--surface-canvas) 68%, var(--surface));
+  padding: 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  animation: dockDrawerIn 180ms ease-out;
+}
+
+@keyframes dockDrawerIn {
+  from {
+    opacity: 0;
+    transform: translateY(-4px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.control-dock-drawer .angle-mini-preview {
+  margin: 0;
+  background: var(--surface);
+}
+
+.dock-drawer-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px 14px;
+}
+
+.camera-chip-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.camera-chip-label {
+  font-size: 11.5px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--ink-muted);
+  margin-right: 2px;
+}
+
+.camera-chip {
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--ink-secondary);
+  border-radius: var(--radius-pill);
+  padding: 4px 11px;
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: border-color 140ms ease, background-color 140ms ease, color 140ms ease;
+}
+
+.camera-chip:hover {
+  border-color: var(--border-strong);
+  color: var(--ink);
+}
+
+.camera-chip--active {
+  border-color: color-mix(in srgb, var(--sage) 48%, var(--border));
+  background: color-mix(in srgb, var(--sage-soft) 72%, var(--surface));
+  color: var(--ink);
+}
+
+.camera-chip--xs {
+  padding: 3px 9px;
+  font-size: 11px;
+}
+
+.dock-drawer-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+/* Enhanced Silhouette Preview Badge & Compact Mode (for Mini-Window) */
+.angle-mini-badge--muted {
+  background: color-mix(in srgb, var(--surface) 88%, transparent);
+  color: var(--ink-muted);
+  border: 1px solid var(--border);
+}
+
+.angle-mini-readout {
+  position: absolute;
+  bottom: 7px;
+  right: 7px;
+  font-size: 10.5px;
+  font-weight: 500;
+  padding: 2px 7px;
+  border-radius: var(--radius-pill);
+  background: color-mix(in srgb, var(--bg) 78%, transparent);
+  color: var(--ink-secondary);
+  border: 1px solid var(--border);
+  backdrop-filter: blur(6px);
+}
+
+.angle-mini-preview--compact {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 6px;
+  padding: 0;
+  margin: 0;
+  background: transparent;
+  border: none;
+}
+
+.angle-mini-canvas-wrap--compact {
+  width: 100%;
+  max-width: none;
+  aspect-ratio: 520 / 285;
+  border-radius: 10px;
+}
+
+.angle-mini-compact-status {
+  margin: 0;
+  font-size: 11.5px;
+  color: var(--ink-secondary);
+  line-height: 1.35;
+}
+
+/* ==========================================================================
+   Mini-Window Unified Control Dock + On-Demand Silhouette Drawer
+   ========================================================================== */
+
+.pip-shell {
+  overflow-y: auto;
+}
+
+.pip-control-dock {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  padding: 8px;
+  border-radius: var(--radius-md);
+  background: color-mix(in srgb, var(--surface) 78%, var(--bg-subtle));
+  border: 1px solid var(--border);
+}
+
+.pip-dock-row--sensors {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.pip-sensor-chip {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  padding: 4px 8px;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--ink-secondary);
+  font-size: 11px;
+  font-weight: 500;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: border-color 140ms ease, background-color 140ms ease, color 140ms ease;
+}
+
+.pip-sensor-chip:hover:not(:disabled) {
+  border-color: var(--border-strong);
+  color: var(--ink);
+}
+
+.pip-sensor-chip--cam {
+  flex: 1;
+  min-width: 0;
+  justify-content: space-between;
+}
+
+.pip-sensor-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  text-align: left;
+}
+
+.pip-sensor-caret {
+  font-size: 9.5px;
+  opacity: 0.72;
+  flex-shrink: 0;
+}
+
+.pip-sensor-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: color-mix(in srgb, var(--ink-muted) 45%, transparent);
+  flex-shrink: 0;
+  transition: background-color 150ms ease;
+}
+
+.pip-sensor-chip--on {
+  border-color: color-mix(in srgb, var(--sage) 42%, var(--border));
+  background: color-mix(in srgb, var(--sage-soft) 62%, var(--surface));
+  color: var(--ink);
+}
+
+.pip-sensor-chip--on .pip-sensor-dot {
+  background: var(--sage);
+}
+
+.pip-sensor-chip--open {
+  border-color: color-mix(in srgb, var(--sage) 60%, var(--border));
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--sage) 24%, transparent);
+}
+
+.pip-sensor-chip--warm {
+  border-color: color-mix(in srgb, var(--accent) 42%, var(--border));
+  background: color-mix(in srgb, var(--accent-soft) 68%, var(--surface));
+  color: var(--ink);
+}
+
+.pip-camera-drawer {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 9px;
+  border-radius: var(--radius-md);
+  background: color-mix(in srgb, var(--surface) 86%, var(--bg-subtle));
+  border: 1px solid var(--border-strong);
+  animation: dockDrawerIn 160ms ease-out;
+}
+
+.pip-cam-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.pip-drawer-footer {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  padding-top: 6px;
+  border-top: 1px solid var(--border);
+}
+
+.pip-drawer-done {
+  margin-left: auto;
+  font-size: 11.5px;
+}
+
+@media (max-width: 640px) {
+  .control-dock-row {
+    padding: 11px 12px;
+  }
+  .control-dock-meta {
+    width: 100%;
+    padding-top: 2px;
+  }
+}
+
+
 
 
 

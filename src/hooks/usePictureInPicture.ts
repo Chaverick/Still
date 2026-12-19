@@ -457,7 +457,7 @@ export function usePictureInPicture(
       try {
         if (docPiP?.requestWindow) {
           try {
-            const win = await docPiP.requestWindow({ width: 344, height: 356 });
+            const win = await docPiP.requestWindow({ width: 350, height: 376 });
             win.document.documentElement.setAttribute('data-theme', stateRef.current.theme);
             win.document.title = 'Still';
 

@@ -49,6 +49,7 @@ interface TodayViewProps {
   onOpenCalmTools: () => void;
   onOpenCameraSetup: () => void;
   onUpdateSettings: (patch: Partial<StillSettings>) => void;
+  onSelectCamera: (deviceId: string) => void;
   onToggleCamera: () => void;
   onToggleMeetingMode: () => void;
   onClearSpeaking: () => void;
@@ -98,6 +99,7 @@ export function TodayView({
   onOpenCalmTools,
   onOpenCameraSetup,
   onUpdateSettings,
+  onSelectCamera,
   onToggleCamera,
   onToggleMeetingMode,
   onClearSpeaking,
@@ -130,6 +132,7 @@ export function TodayView({
   const [noteTags, setNoteTags] = useState<string[]>([]);
   const [noteFocused, setNoteFocused] = useState(false);
   const [anglePreviewOpen, setAnglePreviewOpen] = useState(false);
+  const [cameraDrawerOpen, setCameraDrawerOpen] = useState(false);
 
   const toggleNoteTag = (tag: string) => {
     setNoteTags((prev) =>
@@ -359,6 +362,11 @@ export function TodayView({
             <CameraAngleMiniPreview
               frameGeometry={frameGeometry}
               warningReason={cameraAngleWarning.reason}
+              isRunning={isRunning}
+              cameraOn={cameraOn}
+              fps={diagnostics.fps}
+              handsCount={diagnostics.handsCount}
+              onAcknowledgeCameraAngle={onAcknowledgeCameraAngle}
             />
           )}
           <div className="welcome-actions">
@@ -392,7 +400,8 @@ export function TodayView({
               className="btn btn-ghost btn-sm"
               onClick={(e) => {
                 e.stopPropagation();
-                onOpenCameraSetup();
+                setAnglePreviewOpen(false);
+                setCameraDrawerOpen(true);
               }}
             >
               Switch camera
@@ -450,119 +459,243 @@ export function TodayView({
       )}
 
       {/* =====================================================================
-          LAYER 1: Quiet Hero (generous whitespace, just 2 primary buttons)
+          LAYER 1: Quiet Hero + Unified Control Dock
           ===================================================================== */}
       <section className="hero-section" aria-label="Session status">
         <TypewriterHeadline text={headline} />
         {subline && <p className="hero-subline">{subline}</p>}
 
-        <div className="hero-toolbar">
-          {!isRunning ? (
-            <button
-              type="button"
-              id="btn-session-toggle"
-              className="btn btn-primary btn-sm"
-              disabled={isBusy}
-              onClick={onStart}
-            >
-              {status === 'requesting-camera'
-                ? 'Starting…'
-                : status === 'loading-models'
-                  ? 'Loading…'
-                  : status === 'choosing-camera'
-                    ? 'Finding camera…'
-                    : 'Begin session'}
-            </button>
-          ) : (
-            <button
-              type="button"
-              id="btn-session-toggle"
-              className="btn btn-subtle btn-sm"
-              onClick={onStop}
-            >
-              Pause
-            </button>
-          )}
+        <div className="control-dock" role="region" aria-label="Session and camera controls">
+          {/* Row 1: Session · Mini-window · Desk/Away · Meeting */}
+          <div className="control-dock-row">
+            <div className="control-dock-group">
+              {!isRunning ? (
+                <button
+                  type="button"
+                  id="btn-session-toggle"
+                  className="btn btn-primary btn-sm"
+                  disabled={isBusy}
+                  onClick={onStart}
+                >
+                  {status === 'requesting-camera'
+                    ? 'Starting…'
+                    : status === 'loading-models'
+                      ? 'Loading…'
+                      : status === 'choosing-camera'
+                        ? 'Finding camera…'
+                        : 'Begin session'}
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  id="btn-session-toggle"
+                  className="btn btn-subtle btn-sm"
+                  onClick={onStop}
+                >
+                  Pause
+                </button>
+              )}
 
-          {pipSupported && (
-            <button
-              type="button"
-              id="btn-toggle-pip"
-              className={`btn btn-sm ${pipActive ? 'btn-subtle' : 'btn-ghost'}`}
-              title="Floats a tiny Still card in the corner over other tabs and Mac apps"
-              onClick={onTogglePiP}
-            >
-              {pipActive ? 'Close mini' : 'Mini-window'}
-            </button>
-          )}
+              {pipSupported && (
+                <button
+                  type="button"
+                  id="btn-toggle-pip"
+                  className={`btn btn-sm ${pipActive ? 'btn-subtle' : 'btn-ghost'}`}
+                  title="Floats a compact Still remote in the corner over other tabs and apps"
+                  onClick={onTogglePiP}
+                >
+                  {pipActive ? 'Close mini' : 'Mini-window'}
+                </button>
+              )}
+            </div>
 
-          <span className="hero-toolbar-sep" aria-hidden="true" />
+            <div className="control-dock-group">
+              <div className="segmented segmented--compact" role="group" aria-label="Where you are working">
+                <button
+                  type="button"
+                  className={`segmented-btn ${settings.workContext === 'desk' ? 'segmented-btn--active' : ''}`}
+                  onClick={() => onUpdateSettings({ workContext: 'desk' })}
+                >
+                  At desk
+                </button>
+                <button
+                  type="button"
+                  className={`segmented-btn ${settings.workContext === 'portable' ? 'segmented-btn--active' : ''}`}
+                  onClick={() => onUpdateSettings({ workContext: 'portable' })}
+                >
+                  Away
+                </button>
+              </div>
 
-          <div className="segmented segmented--compact" role="group" aria-label="Where you are working">
-            <button
-              type="button"
-              className={`segmented-btn ${settings.workContext === 'desk' ? 'segmented-btn--active' : ''}`}
-              onClick={() => onUpdateSettings({ workContext: 'desk' })}
-            >
-              At desk
-            </button>
-            <button
-              type="button"
-              className={`segmented-btn ${settings.workContext === 'portable' ? 'segmented-btn--active' : ''}`}
-              onClick={() => onUpdateSettings({ workContext: 'portable' })}
-            >
-              Away
-            </button>
+              {isRunning && rhythm.isSpeaking && !inMeetingMode ? (
+                <button
+                  type="button"
+                  id="btn-clear-speaking"
+                  className="meeting-pill meeting-pill--compact meeting-pill--speaking"
+                  title="Auto-detected speaking — click if you're not talking to clear for 20s"
+                  onClick={onClearSpeaking}
+                >
+                  <span className="meeting-pill-dot" aria-hidden="true" />
+                  Speaking · ✕
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  id="btn-meeting-toggle"
+                  className={`meeting-pill meeting-pill--compact ${
+                    inMeetingMode ? 'meeting-pill--active' : ''
+                  }`}
+                  aria-pressed={inMeetingMode}
+                  title="Pauses restlessness during listen-only meetings (talking is also detected automatically)"
+                  onClick={onToggleMeetingMode}
+                >
+                  <span className="meeting-pill-dot" aria-hidden="true" />
+                  {inMeetingMode ? 'In meeting' : 'Meeting'}
+                </button>
+              )}
+            </div>
           </div>
 
-          {isRunning && rhythm.isSpeaking && !inMeetingMode ? (
-            <button
-              type="button"
-              id="btn-clear-speaking"
-              className="meeting-pill meeting-pill--compact meeting-pill--speaking"
-              title="Auto-detected speaking — click if you're not talking to clear for 20s"
-              onClick={onClearSpeaking}
-            >
-              <span className="meeting-pill-dot" aria-hidden="true" />
-              Speaking · ✕
-            </button>
-          ) : (
-            <button
-              type="button"
-              id="btn-meeting-toggle"
-              className={`meeting-pill meeting-pill--compact ${
-                inMeetingMode ? 'meeting-pill--active' : ''
-              }`}
-              aria-pressed={inMeetingMode}
-              title="Pauses restlessness during listen-only meetings (talking is also detected automatically)"
-              onClick={onToggleMeetingMode}
-            >
-              <span className="meeting-pill-dot" aria-hidden="true" />
-              {inMeetingMode ? 'In meeting' : 'Meeting'}
-            </button>
-          )}
-        </div>
+          {/* Row 2: Camera (Toggle + Live Silhouette/Switch Drawer) · Quiet FPS Status */}
+          <div className="control-dock-row control-dock-row--sensors">
+            <div className="control-dock-group">
+              <div className={`camera-control-pill ${cameraOn ? 'camera-control-pill--on' : ''}`}>
+                <button
+                  type="button"
+                  id="btn-switch-camera"
+                  role="switch"
+                  aria-checked={cameraOn}
+                  disabled={isBusy}
+                  className="camera-control-toggle"
+                  title={cameraOn ? `Turn ${shortCameraName} off` : `Turn ${shortCameraName} on`}
+                  onClick={onToggleCamera}
+                >
+                  <span className="camera-control-name">{shortCameraName}</span>
+                  <span className="sensor-mini-switch" aria-hidden="true">
+                    <span className="sensor-mini-thumb" />
+                  </span>
+                </button>
+                <span className="camera-control-divider" aria-hidden="true" />
+                <button
+                  type="button"
+                  id="btn-toggle-camera-drawer"
+                  className={`camera-control-view-btn ${cameraDrawerOpen ? 'camera-control-view-btn--open' : ''}`}
+                  aria-expanded={cameraDrawerOpen}
+                  title="Open live outline view & camera switcher"
+                  onClick={() => setCameraDrawerOpen((open) => !open)}
+                >
+                  <svg
+                    className="camera-control-eye"
+                    viewBox="0 0 16 16"
+                    width="13"
+                    height="13"
+                    fill="none"
+                    stroke="currentColor"
+                    strokeWidth="1.45"
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                    aria-hidden="true"
+                  >
+                    <path d="M1.5 8s2.4-4 6.5-4 6.5 4 6.5 4-2.4 4-6.5 4-6.5-4-6.5-4Z" />
+                    <circle cx="8" cy="8" r="1.9" />
+                  </svg>
+                  <span>{cameraDrawerOpen ? 'Hide' : 'View'}</span>
+                  <span className="camera-control-caret" aria-hidden="true">
+                    {cameraDrawerOpen ? '▴' : '▾'}
+                  </span>
+                </button>
+              </div>
+            </div>
 
-        {/* Clean Camera on/off switch (switches on automatically when you start) */}
-        <div className="sensor-switch-row" role="group" aria-label="Camera switch">
-          <button
-            type="button"
-            id="btn-switch-camera"
-            role="switch"
-            aria-checked={cameraOn}
-            disabled={isBusy}
-            className={`sensor-toggle-pill ${cameraOn ? 'sensor-toggle-pill--on' : ''}`}
-            title={cameraOn ? `Turn ${shortCameraName} off` : `Turn ${shortCameraName} on`}
-            onClick={onToggleCamera}
-          >
-            <span>{shortCameraName}</span>
-            <span className="sensor-mini-switch" aria-hidden="true">
-              <span className="sensor-mini-thumb" />
-            </span>
-          </button>
+            {isRunning && (
+              <div className="control-dock-meta tabular">
+                <span
+                  className={`dock-live-dot ${
+                    !cameraOn || diagnostics.cameraStalled
+                      ? 'dock-live-dot--warn'
+                      : diagnostics.faceState === 'away'
+                        ? 'dock-live-dot--muted'
+                        : 'dock-live-dot--live'
+                  }`}
+                  aria-hidden="true"
+                />
+                <span>
+                  {!cameraOn
+                    ? 'Camera off'
+                    : diagnostics.cameraStalled
+                      ? 'Camera paused'
+                      : diagnostics.faceState === 'away'
+                        ? 'Waiting for face'
+                        : `${diagnostics.fps > 0 ? `${diagnostics.fps.toFixed(0)} FPS` : 'Live'}`}
+                </span>
+              </div>
+            )}
+          </div>
 
-          {cameraOn && rhythm.dualCameraActive && (
-            <span className="rhythm-quiet-tag">2 cams</span>
+          {/* On-Demand Expandable Silhouette View + Camera Switcher Drawer (closed by default) */}
+          {cameraDrawerOpen && (
+            <div className="control-dock-drawer" role="region" aria-label="Live silhouette and camera controls">
+              <CameraAngleMiniPreview
+                frameGeometry={frameGeometry}
+                warningReason={cameraAngleWarning?.reason ?? null}
+                isRunning={isRunning}
+                cameraOn={cameraOn}
+                fps={diagnostics.fps}
+                handsCount={diagnostics.handsCount}
+                onAcknowledgeCameraAngle={isRunning && cameraOn ? onAcknowledgeCameraAngle : undefined}
+              />
+
+              <div className="dock-drawer-controls">
+                <div className="camera-chip-row" role="group" aria-label="Choose camera">
+                  <span className="camera-chip-label">Camera</span>
+                  <button
+                    type="button"
+                    className={`camera-chip ${settings.selectedCameraId === '' ? 'camera-chip--active' : ''}`}
+                    onClick={() => onSelectCamera('')}
+                  >
+                    Auto
+                  </button>
+                  {availableCameras.map((cam) => (
+                    <button
+                      key={cam.deviceId}
+                      type="button"
+                      className={`camera-chip ${settings.selectedCameraId === cam.deviceId ? 'camera-chip--active' : ''}`}
+                      onClick={() => onSelectCamera(cam.deviceId)}
+                    >
+                      {formatCameraLabel(cam.label)}
+                    </button>
+                  ))}
+                </div>
+
+                <div className="dock-drawer-actions">
+                  {isRunning && cameraOn && availableCameras.length >= 2 && (
+                    <button
+                      type="button"
+                      className="btn btn-subtle btn-xs"
+                      onClick={onRescanBestCamera}
+                    >
+                      Rescan best
+                    </button>
+                  )}
+                  {isRunning && cameraOn && frameGeometry?.facePresent && (
+                    <button
+                      type="button"
+                      className="btn btn-subtle btn-xs"
+                      onClick={onAcknowledgeCameraAngle}
+                    >
+                      Save desk angle
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    className="text-link-btn text-link-btn--muted"
+                    onClick={onOpenCameraSetup}
+                  >
+                    Zone settings →
+                  </button>
+                </div>
+              </div>
+            </div>
           )}
         </div>
 

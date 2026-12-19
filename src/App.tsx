@@ -1051,6 +1051,12 @@ export function App() {
             sideAngle={session.diagnostics.sideAngle}
             cameraState={session.diagnostics.cameraState}
             cameraStalled={session.diagnostics.cameraStalled}
+            cameraOn={session.cameraOn}
+            cameraLabel={session.diagnostics.cameraLabel}
+            selectedCameraId={settings.selectedCameraId}
+            availableCameras={session.availableCameras}
+            frameGeometry={session.frameGeometry}
+            pipWindow={pip.pipWindow}
             detectCount={session.diagnostics.detectCount}
             handsCount={session.diagnostics.handsCount}
             fps={session.diagnostics.fps}
@@ -1069,6 +1075,13 @@ export function App() {
             pendingPosturePrompt={session.rhythm.pendingPosturePrompt}
             cameraAngleWarning={session.cameraAngleWarning}
             onAcknowledgeCameraAngle={session.acknowledgeCameraAngle}
+            onToggleCamera={() => {
+              pip.primeCanvasVideo();
+              session.toggleCamera();
+            }}
+            onSelectCamera={handleSelectCamera}
+            onRescanBestCamera={() => void session.rescanBestCamera('manual')}
+            onUpdateWorkContext={(next) => updateSettings({ workContext: next })}
             onTogglePosture={session.setPostureManual}
             onConfirmPosturePrompt={session.confirmPosturePrompt}
             onToggleMeetingMode={session.toggleMeetingMode}
@@ -1193,6 +1206,7 @@ export function App() {
             onOpenCalmTools={() => setActiveTab('calm')}
             onOpenCameraSetup={handleOpenCameraSetup}
             onUpdateSettings={updateSettings}
+            onSelectCamera={handleSelectCamera}
             onToggleCamera={() => {
               pip.primeCanvasVideo();
               session.toggleCamera();
