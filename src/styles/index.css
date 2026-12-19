@@ -2133,7 +2133,7 @@ input[type='range'] {
    ========================================================================== */
 
 .hero-headline {
-  min-height: 2.35em;
+  min-height: 1.18em;
 }
 
 .type-caret {
@@ -5398,6 +5398,111 @@ input[type='range'] {
     padding-top: 2px;
   }
 }
+
+/* Tighter Hero Headline -> Command Strip Rhythm */
+.hero-section {
+  gap: 8px;
+}
+
+.cmd-bar-wrap {
+  margin-top: 4px;
+}
+
+/* Compact Shrunken Mini-Window Body & Stage 1 False Alarm Bar */
+.pip-top-compact-time {
+  color: var(--ink-muted);
+  font-weight: 400;
+}
+
+.pip-compact-body {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  padding-top: 2px;
+}
+
+.pip-compact-controls {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.pip-compact-controls .micro-chip {
+  flex: 1;
+  min-width: 0;
+  height: 28px;
+  padding: 0 6px;
+}
+
+.pip-stage1-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 5px 8px;
+  border-radius: var(--radius-sm);
+  background: color-mix(in srgb, var(--accent-soft) 80%, var(--surface));
+  border: 1px solid color-mix(in srgb, var(--accent) 42%, var(--border));
+}
+
+/* Live False-Alarm Calibration Stepper Strip (Dwell / Zone / Pinch) */
+.cal-strip {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px;
+  padding-top: 6px;
+  border-top: 1px solid var(--border);
+}
+
+.cal-stepper {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  height: 26px;
+  padding: 0 5px 0 8px;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--border);
+  background: var(--surface);
+  font-size: 11px;
+  color: var(--ink-secondary);
+}
+
+.cal-stepper-label {
+  font-size: 10.5px;
+  color: var(--ink-muted);
+  margin-right: 1px;
+}
+
+.cal-step-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  border: none;
+  border-radius: 50%;
+  background: transparent;
+  color: var(--ink-secondary);
+  font-size: 13px;
+  line-height: 1;
+  cursor: pointer;
+  transition: background-color 120ms ease, color 120ms ease;
+}
+
+.cal-step-btn:hover {
+  background: var(--surface-hover);
+  color: var(--ink);
+}
+
+.cal-step-val {
+  min-width: 28px;
+  text-align: center;
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--ink);
+}
+
 
 
 

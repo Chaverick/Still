@@ -624,7 +624,31 @@ export function App() {
     updateSettings({ pinchFilterEnabled: true });
     setFalseAlarmTimestamps([]);
     session.showWhisper('Pinch-posture filter enabled · ignores open-palm scratches', undefined, 4500);
-  }, [session, updateSettings]);
+  }, [session, settings.pinchFilterEnabled, updateSettings]);
+
+  const handleAdjustStage1Dwell = useCallback(
+    (delta: number) => {
+      const next1 = Math.max(0.6, Math.min(2.5, Number((settings.stage1DwellSec + delta).toFixed(1))));
+      const next2 = Math.min(
+        4.5,
+        Math.max(Number((settings.stage2DwellSec + delta).toFixed(1)), Number((next1 + 0.6).toFixed(1)))
+      );
+      updateSettings({ stage1DwellSec: next1, stage2DwellSec: next2 });
+    },
+    [settings.stage1DwellSec, settings.stage2DwellSec, updateSettings]
+  );
+
+  const handleAdjustZoneScale = useCallback(
+    (delta: number) => {
+      const nextZone = Math.max(0.65, Math.min(1.45, Number((settings.zoneScale + delta).toFixed(2))));
+      updateSettings({ zoneScale: nextZone });
+    },
+    [settings.zoneScale, updateSettings]
+  );
+
+  const handleTogglePinchFilter = useCallback(() => {
+    updateSettings({ pinchFilterEnabled: !settings.pinchFilterEnabled });
+  }, [settings.pinchFilterEnabled, updateSettings]);
 
   const handleDismissFalseAlarmNudge = useCallback(() => {
     setFalseAlarmTimestamps([]);
@@ -1046,6 +1070,7 @@ export function App() {
             urgesRedirected={today.urgesRedirected}
             handInZone={Boolean(session.frameGeometry?.handInZone)}
             stage1Glow={session.edgeGlowActive}
+            stage1AutoCatchActive={Boolean(session.stage1AutoCatch)}
             stage2AlertOpen={pauseSheetState.open}
             faceState={session.diagnostics.faceState}
             sideAngle={session.diagnostics.sideAngle}
@@ -1061,7 +1086,10 @@ export function App() {
             handsCount={session.diagnostics.handsCount}
             fps={session.diagnostics.fps}
             dwellSec={session.dwellSec}
+            stage1DwellSec={settings.stage1DwellSec}
             stage2DwellSec={settings.stage2DwellSec}
+            zoneScale={settings.zoneScale}
+            pinchFilterEnabled={settings.pinchFilterEnabled}
             pinnedResponses={settings.pinnedResponses}
             workContext={settings.workContext}
             sitStandGuidanceEnabled={settings.sitStandGuidanceEnabled}
@@ -1095,6 +1123,10 @@ export function App() {
             onAutoCatch={handlePauseAutoCatch}
             onGraceRecovery={() => handlePauseGraceRecovery()}
             onFalseAlarm={handlePauseFalseAlarm}
+            onCancelStage1FalseAlarm={handleCancelStage1FalseAlarm}
+            onAdjustStage1Dwell={handleAdjustStage1Dwell}
+            onAdjustZoneScale={handleAdjustZoneScale}
+            onTogglePinchFilter={handleTogglePinchFilter}
             onTagFalseAlarm={(reason) => handleTagFalseAlarm(reason)}
             onClosePiP={() => void pip.closePiP()}
           />,
